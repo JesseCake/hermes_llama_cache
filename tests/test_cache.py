@@ -312,3 +312,39 @@ def test_parking_can_be_turned_off(setup, monkeypatch):
     fake.calls.clear()
     turn(c, fake, "dean", "dean1", ("user", "his"))
     assert not any("park" in f for f in fake.files)
+
+
+
+def test_a_busy_slot_after_the_first_request_saves_at_the_next_one(setup, monkeypatch):
+    c, fake = setup
+    real = fake.slot
+    busy = {"on": True}
+    monkeypatch.setattr(fake, "slot", lambda i: {**real(i), "is_processing": busy["on"]})
+    c.prepare(req(("user", "a")), base_url=URL, session_id="s1", platform="voice")  # busy: left alone
+    busy["on"] = False
+    assert c.prepare(req(("user", "a")), base_url=URL, session_id="s1", platform="voice") == "new"
+    fake.task += 1
+    busy["on"] = True                                  # the next model call is already running
+    c.after_request(session_id="s1", usage={"prompt_tokens": 50})
+    assert "save" not in fake.calls
+    busy["on"] = False
+    out = c.prepare(req(("user", "a"), ("assistant", "tool call"), ("tool", "result")), base_url=URL,
+                    session_id="s1", platform="voice")
+    assert out == "continue" and fake.calls == ["save"]
+
+
+def test_a_busy_slot_is_left_alone(setup, monkeypatch):
+    c, fake = setup
+    real = fake.slot
+    monkeypatch.setattr(fake, "slot", lambda i: {**real(i), "is_processing": True})
+    assert c.prepare(req(("user", "a")), base_url=URL, session_id="s1", platform="voice") == "busy"
+    assert fake.calls == []
+
+
+
+def test_a_resumed_start_the_library_lacks_is_saved(setup):
+    c, fake = setup
+    saved(c, fake)
+    c.library.clear()                                  # e.g. its first save was skipped
+    assert run(c, fake, req(("user", "c")), "s3") == "resumed"
+    assert fake.calls == ["save"]

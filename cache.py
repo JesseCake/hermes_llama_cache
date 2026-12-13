@@ -77,6 +77,7 @@ _DECISIONS = {
     "restored": "loaded the saved start",
     "new": "a start the library doesn't have; llama-server reads it now, and it's saved straight after",
     "seen": "a start not saved yet; counted (save_after_seen asks to wait for more sightings)",
+    "busy": "the slot is busy with another request; left to llama-server",
 }
 
 PARK_KEEP_S = 6 * 3600  # a conversation parked longer than this is assumed finished
@@ -212,8 +213,10 @@ class Cache:
                 info = server.slot(slot)
             except LlamaError as exc:
                 return self._turn_off(root, f"no llama-server slots endpoint ({exc})") if exc.status else ""
-            if info is None or info.get("is_processing"):
+            if info is None:
                 return ""
+            if info.get("is_processing"):
+                return "busy"
             rec = self._slots.get((root, slot))
             if rec is None:
                 rec = self.library.slot_record(root, slot)  # after a restart: what was there before
@@ -222,6 +225,10 @@ class Cache:
             ours = bool(rec) and rec.get("task") is not None and rec["task"] == info.get("id_task")
             if (ours and not rec.get("start") and rec.get("sig")
                     and sig[:len(rec["sig"])] == rec["sig"]):
+                if rec.get("save_wanted"):
+                    # The save after this conversation's first request didn't get a quiet moment; the
+                    # slot holds this conversation and is idle now, so save it before carrying on.
+                    self._save_now(server, root, slot, rec, *rec.pop("save_wanted"))
                 return self._ran(root, slot, session_id, sig, rec["anchor"], rec["calls"], "continue",
                                  keep=rec)
             owner = "/".join(x for x in (_profile(), platform) if x) or "agent"
@@ -249,8 +256,10 @@ class Cache:
                     and rec["calls"] < settings.checkpoint_calls):
                 # Same opening, short conversations since, nothing else on the slot: llama-server's own
                 # checkpoint at the end of the opening is still there. No load needed.
+                # The library may not have it (its first save was skipped): save after this request.
+                save = None if self.library.lookup(root, key) else (key, owner)
                 return self._ran(root, slot, session_id, sig, anchor, rec["calls"], "resumed",
-                                 trusted=tokens, owner=owner, start_tokens=tokens, key=key)
+                                 trusted=tokens, owner=owner, start_tokens=tokens, key=key, save=save)
             entry = self.library.lookup(root, key)
             save = None
             if entry:
@@ -377,14 +386,18 @@ class Cache:
         """Save the slot right after the first request with a new start. Skipped if anything else has
         run there since (the slot's last prompt isn't ours) or the start got saved meanwhile."""
         prompt, theirs = usage.get("prompt_tokens"), info.get("n_prompt_tokens")
-        # /slots counts a few more prompt tokens than the reply's usage (29 against 26): a different
-        # job on the slot shows up as a different size altogether.
+        # /slots and the reply's usage count the prompt slightly differently (29 against 26 for a short
+        # chat, 11,609 against 11,569 for a Hermes request with tools): a different job on the slot
+        # shows up as a different size altogether. A wrong guess costs a useless file, never a wrong
+        # answer: llama-server only reuses tokens that match the prompt it's given.
         if info.get("is_processing"):
-            logger.info("llama-cache: didn't save %s's start: slot %d is busy again", label, slot)
+            logger.info("llama-cache: slot %d is busy again; saving %s's start at its next request", slot, label)
+            rec["save_wanted"] = (key, label)
             return
-        if prompt and theirs is not None and abs(theirs - prompt) > 16:
-            logger.info("llama-cache: didn't save %s's start: slot %d's last prompt was %s tokens, ours %s "
-                        "(something else ran there)", label, slot, theirs, prompt)
+        if prompt and theirs is not None and abs(theirs - prompt) > max(64, prompt // 20):
+            logger.info("llama-cache: slot %d's last prompt was %s tokens, ours %s; saving %s's start at its "
+                        "next request if the slot is still its", slot, theirs, prompt, label)
+            rec["save_wanted"] = (key, label)
             return
         settings = self.settings()
         with self._lock(root, slot):
@@ -396,8 +409,9 @@ class Cache:
             try:
                 now_task = server.slot(slot).get("id_task")
                 if now_task != rec.get("task"):
-                    logger.info("llama-cache: didn't save %s's start: slot %d moved on (job %s, ours %s)",
-                                label, slot, now_task, rec.get("task"))
+                    logger.info("llama-cache: slot %d moved on (job %s, ours %s); saving %s's start at its "
+                                "next request if the slot is still its", slot, now_task, rec.get("task"), label)
+                    rec["save_wanted"] = (key, label)
                     return
                 out = server.save(slot, file)
             except LlamaError as exc:
@@ -412,6 +426,26 @@ class Cache:
             logger.info("llama-cache: saved the start of %s (with its first exchange, %s tokens, %.0f MB) as %s "
                         "in %.1f s%s", label, out.get("n_saved"), (out.get("n_written") or 0) / 1e6, file,
                         time.monotonic() - t, f", replacing {evicted.get('label')}" if evicted else "")
+
+    def _save_now(self, server: Server, root: str, slot: int, rec: dict, key: str, label: str) -> None:
+        """Save the slot, known to hold this conversation (start included), as the start's snapshot.
+        Called with the slot's lock held, before the conversation's next request runs."""
+        if self.library.lookup(root, key):
+            return
+        settings = self.settings()
+        file, evicts = self.library.choose_file(root, settings)
+        t = time.monotonic()
+        try:
+            out = server.save(slot, file)
+        except LlamaError as exc:
+            logger.info("llama-cache: didn't save %s's start: %s", label, exc)
+            return
+        evicted = self.library.lookup(root, evicts) if evicts else None
+        self.library.add(root, key, file, tokens=int(out.get("n_saved") or 0),
+                         size=int(out.get("n_written") or 0), label=label)
+        logger.info("llama-cache: saved the start of %s (with its conversation so far, %s tokens, %.0f MB) as "
+                    "%s in %.1f s%s", label, out.get("n_saved"), (out.get("n_written") or 0) / 1e6, file,
+                    time.monotonic() - t, f", replacing {evicted.get('label')}" if evicted else "")
 
     # ── reloading after a conversation ───────────────────────────────────────
 

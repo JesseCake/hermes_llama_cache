@@ -351,7 +351,19 @@ class Cache:
         return settings
 
 
-CACHE = Cache()
+def _shared_cache() -> "Cache":
+    """One cache for the whole process. Hermes imports a plugin once per profile that enables it
+    (``hermes_plugins.llama_cache``, ``hermes_plugins.llama_cache__home_<id>``, ...); every copy uses
+    the first one's cache, so all agents share one set of notes and one lock per slot."""
+    import sys
+    import types
+
+    holder = sys.modules.setdefault(_SHARED, types.ModuleType(_SHARED))
+    return holder.__dict__.setdefault("CACHE", Cache())  # setdefault: atomic, the first copy wins
+
+
+_SHARED = "_hermes_llama_cache_shared"
+CACHE = _shared_cache()
 
 
 def reload_last_start(platform: str) -> bool:

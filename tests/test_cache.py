@@ -204,3 +204,17 @@ def test_start_and_opening_messages():
 ])
 def test_cut_before_header(common, cut):
     assert llama.cut_before_header(common) == cut
+
+
+def test_every_copy_of_the_plugin_shares_one_cache():
+    import importlib.util, sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    spec = importlib.util.spec_from_file_location("copy_two.cache", root / "cache.py",
+                                                  submodule_search_locations=None)
+    sys.modules.setdefault("copy_two", type(sys)("copy_two")).__path__ = [str(root)]
+    for dep in ("prefix", "llama", "library"):
+        sys.modules[f"copy_two.{dep}"] = sys.modules[cache_mod.__name__.rsplit(".", 1)[0] + "." + dep]
+    two = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(two)
+    assert two.CACHE is cache_mod.CACHE

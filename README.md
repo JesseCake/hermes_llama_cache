@@ -1,132 +1,262 @@
-# hermes_llama_cache
+# llama-server prompt cache for Hermes
 
-Faster prompts for [Hermes Agent](https://github.com/NousResearch/hermes-agent) on
-[llama-server](https://github.com/ggml-org/llama.cpp), for small machines running hybrid models
-(Qwen 3.5/4 A3B and similar).
+Faster replies from [Hermes Agent](https://github.com/NousResearch/hermes-agent) running on your own
+[llama-server](https://github.com/ggml-org/llama.cpp), especially on small machines with hybrid
+models (Qwen 3.5/4 A3B and similar). The plugin keeps a library of each agent's prompt start saved
+on the server and loads it back when a conversation starts, so the model never has to read the same
+10-30K tokens of instructions and tools twice.
 
-Every conversation an agent starts begins with the same long prompt: its system prompt and tools,
-often 10-30K tokens. llama-server can reuse that from its cache, but on a hybrid model only from a
-saved state, and it keeps a limited number of those per slot. A long conversation, a background job
-or another agent on the same slot pushes the useful one out, and the next conversation processes the
-whole start again: 20 s to a minute on a Jetson before the first word.
-
-This plugin keeps a library of those starts saved on the server, and loads the right one back into
-the slot whenever a conversation starts:
-
-| Measured on a Jetson Orin, Qwen4-35B-A3B, 10,856-token start | New tokens processed | Time |
+| A new conversation, after another job used the model (Jetson Orin, Qwen4-35B-A3B, 10,856-token start) | Tokens processed | Time to answer |
 | --- | --- | --- |
-| New conversation after another job used the slot, without the plugin | 10,869 | 18 s |
-| The same, with the plugin (load 0.2-0.3 s) | 13 | 0.4 s |
+| Without the plugin | 10,869 | 18 s |
+| With the plugin | 13 | 0.4 s |
 
-## What it does
+## Why this matters
 
-1. **A byte-stable start.** Hermes rebuilds the system prompt for every session, and its end
-   changes often (memory notes, the skills index, the date). The plugin moves that changing tail into
-   a context message of its own, before the conversation's first message, and sorts the tools by
-   name. The start is then identical every time; the model sees the same text.
-2. **A fingerprint per start.** Before a request, the start (system prompt, tools, context message)
-   is rendered by the server's own template and fingerprinted with the model, the server build and
-   the context size.
-3. **Continue, load or save.**
-   - The request continues the conversation the slot last ran (and nothing else used the slot
-     since): nothing to do, llama-server resumes on its own.
-   - Otherwise, if the library has the start, its snapshot is loaded into the slot first (0.2-0.5 s),
-     and only the conversation is processed.
-   - A start the library doesn't have is counted. The second time it's seen, it's processed alone and
-     saved, then the request carries on from it: no extra processing, since the start had to be
-     processed for that request anyway. Something that runs once never takes a place.
-4. **Freshness.** Each snapshot's freshness goes up by 1 every time it's loaded and halves every day
-   (by default). When the library is full, the least fresh snapshot is overwritten. What's used
-   daily stays; a one-off fades out.
+### What the KV cache is
 
-Every failure falls back to the normal request: the plugin can only make things faster. It only acts
-on requests pinned to a slot on a llama-server; everything else passes through untouched (the stable
-start still helps any provider with a prompt cache).
+Before a language model can write a reply, it has to read the whole prompt: the system prompt, the
+descriptions of every tool, and the conversation so far. Reading means running every token through
+every layer of the model, and each attention layer leaves behind a key and a value per token: what
+later tokens look back at. That store of keys and values is the **KV cache**. It's what lets the
+model write each new word without rereading everything before it.
+
+Reading a prompt is the slow part on small hardware. A Jetson-class board reads a few hundred tokens
+a second and writes about fifty, so a 13,000-token prompt costs 20-40 seconds before the first word,
+while the reply itself takes a second or two.
+
+The good news is that most of the prompt doesn't change. An agent's system prompt and tools are the
+same in every conversation; only the conversation differs. llama-server keeps each slot's KV cache
+after a request, and when the next request starts with the same tokens it skips straight to the new
+part. When that works, a new conversation costs only what was said: a fraction of a second.
+
+### Why it often doesn't
+
+- **Hermes rebuilds the system prompt for every session**, and its end changes: memory notes, the
+  skills index, the date. One changed byte early in the prompt and everything after it has to be
+  read again.
+- **Slots are shared.** A background job (memory, titles, a cron job) or another agent that runs in
+  the same slot replaces its cache with its own prompt. The next conversation starts from nothing.
+- **Hybrid models can't step back.** Models such as Qwen 3.5/4 A3B mix attention layers with
+  recurrent layers. A recurrent layer keeps one running state that only moves forward; it can't be
+  trimmed back to "the end of the system prompt" the way a KV cache can. llama-server works around
+  this with **checkpoints**, saved copies of that state at points in the prompt (32 per slot by
+  default, about 60 MB each on Qwen4-35B-A3B). A new conversation can only resume from a checkpoint
+  taken exactly where it diverges from the last one. Checkpoints are thrown out oldest first, so a
+  long conversation full of tool calls pushes out the very one every new conversation needs.
+
+On a desktop GPU this is an annoyance. On a small machine it's the difference between a voice
+assistant that answers in under a second and one that goes quiet for half a minute.
+
+### What this plugin does about it
+
+1. **A byte-stable start.** The changing end of Hermes' system prompt moves into a context message of
+   its own, before the conversation's first message, and the tools are sorted by name. The model sees
+   the same text, and the start is now identical every time.
+2. **A library of saved starts.** Each agent's start is saved on the server once (llama-server can
+   write a slot's whole state, KV cache and recurrent state, to a file). When a conversation starts
+   in a slot that holds something else, its start is loaded back from the file in 0.2-0.5 s instead
+   of being read again. However the slot was used in between, only the new conversation is
+   processed.
+3. **Freshness, so the right starts stay.** A start is saved the second time it's seen, so something
+   that runs once never takes a place. Each load adds 1 to a snapshot's freshness, which halves every
+   day; when the library is full, the least fresh snapshot is overwritten. The agents you use every
+   day keep their places.
+
+Everything is decided per request and fails safe: if anything goes wrong, the request goes ahead
+exactly as it would have without the plugin.
 
 ## Install
 
-1. Start llama-server with somewhere to save slots (and keep your other options):
+No dependencies beyond Python's standard library. Hermes keeps each agent (profile) separate: the
+default agent lives in `~/.hermes`, a named one such as `voice` in `~/.hermes/profiles/voice`. Link
+the plugin into each agent that uses llama-server; they share one library.
 
-   ```bash
-   llama-server -m model.gguf --parallel 2 ... --slot-save-path /home/me/llama-slots
-   ```
+```bash
+git clone https://github.com/JesseCake/hermes_llama_cache ~/hermes_llama_cache
 
-   Each snapshot is about 25-30 KB per token on a Qwen 3.5/4 A3B model (a 13K-token start is about
-   400 MB), so 8 snapshots need a few GB of disk.
-2. Pin each agent to a slot in its provider's `extra_body` (in the profile's `config.yaml`), so its
-   conversations have a home:
+# default agent
+mkdir -p ~/.hermes/plugins
+ln -s ~/hermes_llama_cache ~/.hermes/plugins/llama-cache
+hermes plugins enable llama-cache
 
-   ```yaml
-   custom_providers:
-     - name: local
-       base_url: http://llama-host:8080/v1
-       extra_body:
-         id_slot: 0
-         cache_prompt: true
-   ```
-3. Install the plugin in each profile that uses llama-server and enable it:
+# a named agent, e.g. "voice"
+mkdir -p ~/.hermes/profiles/voice/plugins
+ln -s ~/hermes_llama_cache ~/.hermes/profiles/voice/plugins/llama-cache
+hermes -p voice plugins enable llama-cache
 
-   ```bash
-   git clone https://github.com/JesseCake/hermes_llama_cache ~/hermes_llama_cache
-   ln -s ~/hermes_llama_cache ~/.hermes/plugins/llama-cache                       # default profile
-   ln -s ~/hermes_llama_cache ~/.hermes/profiles/<profile>/plugins/llama-cache    # other profiles
-   hermes plugins enable llama-cache            # per profile: hermes -p <profile> plugins enable llama-cache
-   ```
-4. Restart the gateway.
+hermes gateway restart          # if you run the gateway
+```
+
+Use `~` or a full path in the link: a relative one is resolved from inside `plugins/` and breaks.
+Updating is `cd ~/hermes_llama_cache && git pull` and a gateway restart.
+
+Then set up the server and pin each agent to a slot, below.
+
+## Setting up llama-server
+
+The plugin needs two things from the server: somewhere to save slots (`--slot-save-path`), and
+requests pinned to a slot, so it knows where each conversation lives.
+
+### Save slots to disk
+
+Add `--slot-save-path` with a folder on the server's disk:
+
+```bash
+mkdir -p ~/llama-slots
+llama-server -m model.gguf ... --slot-save-path ~/llama-slots
+```
+
+Snapshots are about 25-30 KB per token on Qwen 3.5/4 A3B models (a 10,856-token start saved as
+277 MB), so a library of 8 needs a few GB. Saving and loading takes a fraction of a second from an
+SSD. The files are named `hermes-llama-cache-0.bin` to `-7.bin` and reused; nothing else in the
+folder is touched.
+
+### Example: a RAM-limited board
+
+A board with about 14 GB of memory shared between CPU and GPU (a Jetson-class device), running
+Qwen4-35B-A3B at a 2-bit quantisation with two slots, one for a voice assistant and one for
+everything else:
+
+```bash
+./llama.cpp/build/bin/llama-server \
+  -m ~/models/qwen4/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf \
+  -ngl 99 -fa on \
+  --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU \
+  -c 196608 --parallel 2 \
+  -ctk q4_0 -ctv q4_0 \
+  --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \
+  --host 0.0.0.0 --port 8080 \
+  --mmproj ~/models/qwen4/mmproj-F16.gguf \
+  --cache-ram 0 \
+  --slot-save-path ~/llama-slots
+```
+
+| Option | Why |
+| --- | --- |
+| `-ngl 99` | Every layer on the GPU |
+| `-fa on` | Flash attention: faster, and needed for a quantised KV cache |
+| `--load-mode mmap` | Map the model file instead of copying it into memory, so the OS can page it |
+| `--lazy-mode on`, `-ot per_layer_token_embd=CPU` | Keep the large per-layer embedding table on the CPU side and read its rows from disk on demand, instead of holding it all in memory |
+| `-c 196608 --parallel 2` | Two slots of 98,304 tokens each: long conversations fit, and two agents can work at once |
+| `-ctk q4_0 -ctv q4_0` | A 4-bit KV cache: a quarter of the memory of the default, for a small loss of precision |
+| `--temp ... --min-p ...` | The model's recommended sampling settings |
+| `--host 0.0.0.0` | Reachable from the machine running Hermes. Only do this on a network you trust: llama-server has no authentication unless you add `--api-key` |
+| `--mmproj` | The vision projector, so the agent can look at images |
+| `--cache-ram 0` | Turns off llama-server's own copy of old prompts in system RAM. On a board with no memory to spare it only adds pressure; this plugin keeps starts on disk instead |
+| `--slot-save-path` | Lets the plugin save and load slots |
+
+On a machine with more memory you can leave out the memory-saving options:
+
+```bash
+llama-server -m model.gguf -ngl 99 -fa on -c 131072 --parallel 2 \
+  --host 0.0.0.0 --port 8080 --slot-save-path ~/llama-slots
+```
+
+To keep the server running after you log out, start it in `screen` or `tmux`, or as a systemd
+service.
+
+### Pin each agent to a slot
+
+In each agent's `config.yaml`, give the provider an `id_slot` in its `extra_body`. Agents that talk a
+lot (a voice assistant) are best given a slot of their own; quieter ones can share.
+
+```yaml
+custom_providers:
+  - name: local
+    base_url: http://llama-host:8080/v1
+    extra_body:
+      id_slot: 0
+      cache_prompt: true
+```
+
+Requests without an `id_slot` are left alone (the byte-stable start still helps them). Pinning also
+stops an unpinned agent landing in another agent's slot and wiping its cache.
+
+Set background tasks to the shared slot too, so they never touch a dedicated one, for example
+`auxiliary.<task>.extra_body.id_slot: 0` in that agent's `config.yaml`.
 
 ## Settings
 
-Optional, in a profile's `config.yaml`:
+All optional, in an agent's `config.yaml`:
 
 ```yaml
 llama_cache:
-  enabled: true          # false turns it off for this profile
+  enabled: true          # false turns it off for this agent
   max_snapshots: 8       # per server; the least fresh is overwritten when full
   half_life_hours: 24    # how fast freshness fades
-  save_after_seen: 2     # save a new start on its 2nd sighting
+  save_after_seen: 2     # save a new start the 2nd time it's seen
 ```
 
 ## Commands
 
 ```bash
-hermes llama-cache status    # saved starts, freshest first: agent, size, freshness, loads, last use
-hermes llama-cache clear     # forget them all (the server's files are reused as new ones are saved)
+hermes llama-cache status    # the saved starts, freshest first: agent, size, freshness, loads, last use
+hermes llama-cache clear     # forget them all; the files on the server are reused as new ones are saved
+```
+
+```
+llama-cache: up to 8 saved starts per server, freshness halves every 24 h, a start is saved on sighting 2
+
+http://llama-host:8080: 3 saved, 1 seen once
+  voice/discord                 12,705 tokens    331 MB  freshness  6.12    41 loads  last 3m ago  hermes-llama-cache-0.bin
+  default/telegram              14,210 tokens    368 MB  freshness  2.40    12 loads  last 1h ago  hermes-llama-cache-1.bin
+  research/cli                   9,877 tokens    256 MB  freshness  0.71     2 loads  last 9h ago  hermes-llama-cache-2.bin
 ```
 
 ## How it works
 
-- llama-server's `/slots/{id}?action=save|restore` writes a slot's whole state (attention cache and
-  the hybrid model's recurrent state) to a file in `--slot-save-path` and loads it back. A loaded
-  start behaves exactly like a freshly processed one.
-- The start is cut where the conversation's first message would begin: the plugin renders the
-  messages twice through `/apply-template` with different stand-in first messages, takes what both
-  share, and cuts before the stand-in's header. `/tokenize` must confirm the cut's tokens are the
-  first tokens of the full prompt, or nothing is cached.
-- Whether a request continues the slot is decided from its messages (the previous request's messages
-  followed by new ones) and the slot's last task id from `/slots`: if another task ran since, the slot
-  no longer holds this conversation.
-- The server can't delete saved files, so a fixed set of names (`hermes-llama-cache-0.bin` ...) is
-  reused. The index (which start is in which file, and how fresh) is kept on the Hermes machine in
-  `~/.cache/hermes-llama-cache/index.json`, shared by every profile and the command.
+Before every request an agent sends to a pinned slot:
 
-## Log lines
+1. **Does it continue the slot's conversation?** Its messages are the previous request's messages
+   plus new ones, and the slot's last task (from `/slots`) is that request's: nothing else has run
+   there since. Then nothing is done; llama-server carries on from its own cache.
+2. **Otherwise, the start is fingerprinted.** The start is the system prompt, the tools and the
+   context message. It's rendered by the server's own chat template (`/apply-template`), twice with
+   different stand-in first messages; the text both share, cut before the stand-in's header, is the
+   start. `/tokenize` must confirm its tokens are exactly the first tokens of the full prompt, or
+   nothing is cached. The fingerprint also covers the model file, the server build and the context
+   size, so a snapshot is never loaded into a different model.
+3. **In the library:** `/slots/{id}?action=restore` loads it, and the request carries on from there.
+4. **Not in the library:** the sighting is counted. On the second, the start is processed alone
+   (`/completion` with nothing to generate), saved with `/slots/{id}?action=save`, and the request
+   carries on from it. The start had to be read for that request anyway, so saving costs only the
+   write.
 
-In the profile's `logs/agent.log`:
+The library's index (which start is in which file, its freshness and use) is a JSON file on the
+Hermes machine, `~/.cache/hermes-llama-cache/index.json`, shared by every agent and the command and
+locked while it's changed. llama-server can't delete saved files, so a fixed set of names is reused.
 
-- `llama-cache: loaded the saved start of voice/supernova_satellite (12,705 tokens) into slot 1 in 0.31 s`
-- `llama-cache: saved the start of default/telegram (...)`, with `replacing ...` when the library was full
-- `llama-cache: prompt start changed (system prompt) for voice/...`: the start is different from last
-  time, so it's processed (and, on its second sighting, saved) again. Once after a restart, a
-  settings change or at midnight (the date) is normal.
-- `llama-cache: off for http://...: ...`: the server can't save slots (start it with
-  `--slot-save-path`).
+## Troubleshooting
 
-## Development
+Log lines are in each agent's `logs/agent.log`, all starting `llama-cache:`.
 
-```bash
-python -m pytest tests
-```
+| You see | Fix |
+| --- | --- |
+| No `llama-cache:` lines at all | `hermes plugins list` (with `-p <agent>`) should show `llama-cache` enabled; restart the gateway after enabling. Check the agent's provider has an `id_slot` |
+| `off for http://...: llama-server won't save slots` | Start llama-server with `--slot-save-path DIR` |
+| `off for http://...: no llama-server slots endpoint` | The provider isn't llama-server, or it was started with `--no-slots` |
+| `couldn't load hermes-llama-cache-N.bin (...)`, then normal again | The file was missing or from an old server; the plugin forgot it and saves the start again on its next sightings. Normal after changing model or llama.cpp build |
+| `prompt start changed (system prompt) for ...` | The agent's start differs from last time, so it's read in full (and saved again on its second sighting). Normal once after a restart, a settings or skills change, or at midnight (the date). On every conversation means something puts per-conversation text in the system prompt: check that `privacy.redact_pii` is on and that no plugin adds per-session text |
+| Still slow on the first message after a quiet spell | `hermes llama-cache status`: if the agent isn't listed, its start hasn't been seen twice yet, or was pushed out by fresher ones; raise `max_snapshots` |
+| Every request of a conversation says `loaded the saved start` | Something else is using the slot between turns (another agent or a background task). Give the busy agent its own slot, or move background tasks to the shared one |
+| The server's disk fills up | Lower `max_snapshots`. Old files keep their names and are overwritten; delete `hermes-llama-cache-*.bin` in the slot folder by hand after lowering it, then `hermes llama-cache clear` |
+| Out of memory on the server | The plugin uses no server memory beyond the slots you already have. If memory is tight, keep `--cache-ram 0` and a quantised KV cache, as in the example |
+
+## Files
+
+| File | What |
+| --- | --- |
+| `__init__.py` | Registers the request middleware, the after-request hook and the command |
+| `prefix.py` | Moves the changing end of the system prompt into its own message, sorts the tools |
+| `cache.py` | The decision before each request: continue, load, count or save |
+| `library.py` | The index: snapshots, sightings, freshness, which file to reuse |
+| `llama.py` | The llama-server calls: slots, save and restore, rendering and tokenizing the start |
+| `cli.py` | `hermes llama-cache status` and `clear` |
+| `tests/` | `python -m pytest tests` (needs pytest only) |
+
+Needs Linux or macOS (the index lock uses `fcntl`).
 
 ## Licence
 
-MIT, see [LICENSE](LICENSE).
+MIT: see [LICENSE](LICENSE).

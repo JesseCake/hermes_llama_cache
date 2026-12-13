@@ -40,7 +40,7 @@ def setup(tmp_path, monkeypatch):
     fake = FakeServer()
     monkeypatch.setattr(c, "_server", lambda root: fake)
     monkeypatch.setattr(cache_mod, "render_start", lambda server, start, tools, options: (str(start), 42))
-    monkeypatch.setattr(c, "settings", lambda: library.Settings(save_after_seen=2, checkpoint_calls=8))
+    monkeypatch.setattr(c, "settings", lambda: library.Settings(checkpoint_calls=8))
     return c, fake
 
 
@@ -61,19 +61,46 @@ def run(c, fake, request, session, usage=None):
 
 
 def saved(c, fake):
-    """Two conversations: the start is seen, then saved."""
-    assert run(c, fake, req(("user", "a")), "s1") == "seen"
-    fake.task += 1  # something else ran, so the second one can't simply resume
-    assert run(c, fake, req(("user", "b")), "s2") == "saved"
+    """A first conversation: the start is new, read with the request, and saved straight after."""
+    assert run(c, fake, req(("user", "a")), "s1") == "new"
+    assert fake.calls == ["save"]
     fake.calls.clear()
 
 
-def test_new_start_is_counted_then_saved(setup):
+def test_new_start_is_saved_after_its_first_request(setup):
     c, fake = setup
+    assert run(c, fake, req(("user", "a")), "s1") == "new"
+    assert fake.calls == ["save"]                     # no separate read: the request did that
+    fake.task += 1                                    # something else used the slot
+    assert run(c, fake, req(("user", "b")), "s2") == "restored"
+
+
+def test_no_save_if_something_else_ran_before_the_save(setup, monkeypatch):
+    c, fake = setup
+    c.prepare(req(("user", "a")), base_url=URL, session_id="s1", platform="voice")
+    fake.task += 2                                    # ours, then another job, before the hook runs
+    real = fake.slot
+    monkeypatch.setattr(fake, "slot", lambda i: {**real(i), "n_prompt_tokens": 999})
+    c.after_request(session_id="s1", usage={"prompt_tokens": 50})
+    assert "save" not in fake.calls
+
+
+def test_waiting_for_a_second_sighting_is_still_possible(setup, monkeypatch):
+    c, fake = setup
+    monkeypatch.setattr(c, "settings", lambda: library.Settings(save_after_seen=2))
     assert run(c, fake, req(("user", "a")), "s1") == "seen"
-    fake.task += 1
-    assert run(c, fake, req(("user", "b")), "s2") == "saved"
-    assert fake.calls == ["prefill", "save"]
+    fake.task += 1                                    # something else used the slot in between
+    assert run(c, fake, req(("user", "b")), "s2") == "new"
+
+
+def test_the_slot_record_survives_a_restart(setup, tmp_path, monkeypatch):
+    c, fake = setup
+    saved(c, fake)
+    fresh = cache_mod.Cache(c.library)                # same library on disk, nothing in memory
+    monkeypatch.setattr(fresh, "_server", lambda root: fake)
+    monkeypatch.setattr(fresh, "settings", lambda: library.Settings())
+    assert fresh.prepare(req(("user", "next")), base_url=URL, session_id="s9", platform="voice") == "resumed"
+    assert fake.calls == []
 
 
 def test_short_conversations_on_their_own_slot_need_no_load(setup):
@@ -153,7 +180,7 @@ def test_reloaded_start_never_mistaken_for_a_changed_one(setup, monkeypatch):
     c._reload(c._last_start["voice"], 0)
     changed = req(("user", "next"))
     changed["messages"][1]["content"] = "<session_context>\nnew skills\n</session_context>"
-    assert run(c, fake, changed, "s3") == "seen"
+    assert run(c, fake, changed, "s3") == "new"
 
 
 def test_unpinned_requests_are_left_alone(setup):
@@ -178,9 +205,8 @@ def test_server_without_slot_saving_turns_the_cache_off(setup):
         raise llama.LlamaError("POST /slots: HTTP 501 not supported", 501)
     fake.save = refuse
     run(c, fake, req(("user", "a")), "s1")
-    fake.task += 1
-    assert run(c, fake, req(("user", "b")), "s2") == ""
     assert c._off
+    assert run(c, fake, req(("user", "b")), "s2") == ""
 
 
 def test_nothing_to_reload_for_an_unknown_platform(setup):

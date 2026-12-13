@@ -66,15 +66,18 @@ assistant that answers in under a second and one that goes quiet for half a minu
    agent or job has used the slot, the conversation was long enough that llama-server may have
    dropped that checkpoint, or llama-server turned out not to have it. Writes are rarer still: once
    per distinct start, never on an ordinary conversation.
-4. **Freshness, so the right starts stay.** A start is saved the second time it's seen, so something
-   that runs once never takes a place. Each load adds 1 to a snapshot's freshness, which halves every
-   day; when the library is full, the least fresh snapshot is overwritten. The agents you use every
-   day keep their places.
-5. **A conversation survives another agent.** When another agent's message is about to land on a
+4. **Read once, saved straight after.** A start the library doesn't have is read by llama-server
+   with the conversation's first request, as it would be anyway, and the slot is saved right after
+   that request. llama-server checkpoints the message boundaries as it reads, so the saved file
+   serves any later conversation with the same start: nothing is read twice.
+5. **Freshness, so the right starts stay.** Each load adds 1 to a snapshot's freshness, which halves
+   every day; when the library is full, the least fresh snapshot is overwritten, so a start that ran
+   once goes first. The agents you use every day keep their places.
+6. **A conversation survives another agent.** When another agent's message is about to land on a
    slot holding a long conversation (two people sharing a slot, say), that conversation is saved
    first. Its next message loads it back and only the new words are read: 0.8 s instead of reading
    the whole conversation again. Short conversations aren't saved; they're quick to read again.
-6. **Ready before you ask.** When a conversation ends after a long run, its start can be loaded
+7. **Ready before you ask.** When a conversation ends after a long run, its start can be loaded
    straight back into the slot while nothing is happening, so the next conversation continues from
    the slot with no load at all. Other plugins trigger this when they know a conversation is over (a smart-speaker
    plugin calls it on hang-up), and the plugin does it itself when Hermes reports a session ended.
@@ -201,7 +204,7 @@ llama_cache:
   enabled: true          # false turns it off for this agent
   max_snapshots: 8       # per server; the least fresh is overwritten when full
   half_life_hours: 24    # how fast freshness fades
-  save_after_seen: 2     # save a new start the 2nd time it's seen
+  save_after_seen: 1     # save a new start after its 1st request (2: wait for a 2nd sighting)
   checkpoint_calls: 8    # after fewer model calls than this, trust llama-server's own checkpoint
                          # (keep it well under --ctx-checkpoints, default 32; 0 always loads)
   park_min_tokens: 3000  # save a conversation before another agent takes its slot, if it has at
@@ -217,7 +220,7 @@ hermes llama-cache clear     # forget them all; the files on the server are reus
 ```
 
 ```
-llama-cache: up to 8 saved starts per server, freshness halves every 24 h, a start is saved on sighting 2
+llama-cache: up to 8 saved starts per server, freshness halves every 24 h, a start is saved on sighting 1
 
 http://llama-host:8080: 3 saved, 1 seen once
   voice/discord                 12,705 tokens    331 MB  freshness  6.12    41 loads  last 3m ago  hermes-llama-cache-0.bin
@@ -245,10 +248,15 @@ Before every request an agent sends to a pinned slot:
    Afterwards the reply's cached-token count is checked: if llama-server didn't in fact reuse the
    start, the slot isn't trusted again until it has been loaded.
 4. **In the library:** `/slots/{id}?action=restore` loads it, and the request carries on from there.
-5. **Not in the library:** the sighting is counted. On the second, the start is processed alone
-   (`/completion` with nothing to generate), saved with `/slots/{id}?action=save`, and the request
-   carries on from it. The start had to be read for that request anyway, so saving costs only the
-   write.
+5. **Not in the library:** the request goes ahead and llama-server reads the whole prompt, start
+   included. Right after it, if nothing else has run on the slot since (same job number, and the
+   slot's last prompt is ours), the slot is saved with `/slots/{id}?action=save`. The start had to be
+   read for that request anyway, so saving costs only the write, about a second.
+
+**The slot record.** For each slot the plugin keeps what it last put there: which saved start, which
+agent and conversation, how long it is, how many calls since a load, and llama-server's job number
+at the time. It's written to the index after every request, so after a Hermes restart the plugin
+still knows what each slot holds and decides before the request, not after a slow reread.
 
 **Several agents, one slot.** The plugins don't need to know about each other. llama-server numbers
 every job it runs, and `/slots` reports each slot's latest. After each of its requests the plugin
@@ -296,8 +304,8 @@ Log lines are in each agent's `logs/agent.log`, all starting `llama-cache:`.
 | `reloaded the start of ... ready for the next conversation` | A long conversation ended and its start went back into the slot: the next one starts instantly. Nothing to fix |
 | `another agent needs slot N; saved X's conversation` | Two agents share a slot and took turns. The conversation will come back in under a second. Frequent? Give each agent its own slot |
 | `llama-server no longer had this start in slot N` | llama-server had dropped its checkpoint sooner than expected; the next conversation loads the start. If it's frequent, lower `checkpoint_calls` |
-| `couldn't load hermes-llama-cache-N.bin (...)`, then normal again | The file was missing or from an old server; the plugin forgot it and saves the start again on its next sightings. Normal after changing model or llama.cpp build |
-| `prompt start changed (system prompt) for ...` | The agent's start differs from last time, so it's read in full (and saved again on its second sighting). Normal once after a restart, or a settings, skills or memory-note change. On every conversation means something puts per-conversation text in the system prompt: check that `privacy.redact_pii` is on and that no plugin adds per-session text |
+| `couldn't load hermes-llama-cache-N.bin (...)`, then normal again | The file was missing or from an old server; the plugin forgot it and saves the start again after its next use. Normal after changing model or llama.cpp build |
+| `prompt start changed (system prompt) for ...` | The agent's start differs from last time, so it's read in full once and saved right after. Normal once after a restart, or a settings, skills or memory-note change. On every conversation means something puts per-conversation text in the system prompt: check that `privacy.redact_pii` is on and that no plugin adds per-session text |
 | Still slow on the first message after a quiet spell | `hermes llama-cache status`: if the agent isn't listed, its start hasn't been seen twice yet, or was pushed out by fresher ones; raise `max_snapshots` |
 | Every request of a conversation says `loaded the saved start` | Something else is using the slot between turns (another agent or a background task). Give the busy agent its own slot, or move background tasks to the shared one |
 | The server's disk fills up | Lower `max_snapshots`. Old files keep their names and are overwritten; delete `hermes-llama-cache-*.bin` in the slot folder by hand after lowering it, then `hermes llama-cache clear` |
@@ -310,7 +318,7 @@ Log lines are in each agent's `logs/agent.log`, all starting `llama-cache:`.
 | `__init__.py` | Registers the request middleware, the after-request and session-end hooks, and the command |
 | `prefix.py` | Moves the changing end of the system prompt into its own message (and the date into another), sorts the tools |
 | `cache.py` | The decision before each request: continue, load, count or save |
-| `library.py` | The index: snapshots, sightings, freshness, which file to reuse |
+| `library.py` | The index: snapshots, freshness, which file to reuse, and what each slot holds |
 | `llama.py` | The llama-server calls: slots, save and restore, rendering and tokenizing the start |
 | `cli.py` | `hermes llama-cache status` and `clear` |
 | `tests/` | `python -m pytest tests` (needs pytest only) |

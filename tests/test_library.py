@@ -57,5 +57,5 @@ def test_saving_clears_the_sighting_count(tmp_path):
 
 def test_settings_from_config():
     s = Settings.from_config({"max_snapshots": "4", "half_life_hours": 12, "enabled": False})
-    assert (s.max_snapshots, s.half_life_hours, s.enabled, s.save_after_seen) == (4, 12.0, False, 2)
+    assert (s.max_snapshots, s.half_life_hours, s.enabled, s.save_after_seen) == (4, 12.0, False, 1)
     assert Settings.from_config(None) == Settings()

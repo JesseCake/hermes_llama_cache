@@ -30,7 +30,7 @@ class Settings:
     enabled: bool = True
     max_snapshots: int = 8
     half_life_hours: float = 24.0
-    save_after_seen: int = 2
+    save_after_seen: int = 1   # save a new start the first time it's seen (after that request)
     checkpoint_calls: int = 8   # trust llama-server's own checkpoint for fewer calls than this since a load
     park_min_tokens: int = 3000  # save a conversation before another agent takes its slot, if it's this long
     park_files: int = 2          # reused files for those (0 turns it off)
@@ -117,6 +117,21 @@ class Library:
             victim = min(entries, key=lambda k: decayed(entries[k]["score"], entries[k]["scored_at"], now,
                                                         settings.half_life_hours))
             return entries[victim]["file"], victim
+
+    def slot_record(self, root: str, slot: int) -> Optional[dict]:
+        """What the plugin last knew was in *slot*: kept on disk so it survives a restart."""
+        with self._locked() as data:
+            rec = self._server(data, root).get("slots", {}).get(str(slot))
+            return dict(rec) if rec else None
+
+    def set_slot_record(self, root: str, slot: int, rec: Optional[dict]) -> None:
+        keep = ("key", "anchor", "task", "calls", "owner", "session", "tokens", "start_tokens", "start")
+        with self._locked() as data:
+            slots = self._server(data, root).setdefault("slots", {})
+            if rec is None:
+                slots.pop(str(slot), None)
+            else:
+                slots[str(slot)] = {k: rec.get(k) for k in keep if rec.get(k) is not None}
 
     def add(self, root: str, key: str, file: str, tokens: int, size: int, label: str,
             now: Optional[float] = None) -> None:

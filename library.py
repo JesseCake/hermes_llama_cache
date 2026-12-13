@@ -31,6 +31,7 @@ class Settings:
     max_snapshots: int = 8
     half_life_hours: float = 24.0
     save_after_seen: int = 2
+    checkpoint_calls: int = 8   # trust llama-server's own checkpoint for fewer calls than this since a load
 
     @classmethod
     def from_config(cls, cfg: Optional[dict]) -> "Settings":
@@ -41,6 +42,7 @@ class Settings:
             s.max_snapshots = max(1, int(cfg.get("max_snapshots", s.max_snapshots)))
             s.half_life_hours = max(0.1, float(cfg.get("half_life_hours", s.half_life_hours)))
             s.save_after_seen = max(1, int(cfg.get("save_after_seen", s.save_after_seen)))
+            s.checkpoint_calls = max(0, int(cfg.get("checkpoint_calls", s.checkpoint_calls)))
         return s
 
 

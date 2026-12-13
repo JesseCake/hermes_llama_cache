@@ -57,17 +57,22 @@ assistant that answers in under a second and one that goes quiet for half a minu
    now identical every time.
 2. **A library of saved starts.** Each agent's start is saved on the server once (llama-server can
    write a slot's whole state, KV cache and recurrent state, to a file). When a conversation starts
-   in a slot that holds something else, its start is loaded back from the file in 0.2-0.5 s instead
-   of being read again. However the slot was used in between, only the new conversation is
-   processed.
-3. **Freshness, so the right starts stay.** A start is saved the second time it's seen, so something
+   in a slot that something else has used since, its start is loaded back from the file in
+   0.2-0.5 s instead of being read again. However the slot was used in between, only the new
+   conversation is processed.
+3. **Reading from disk only when it helps.** When the same agent comes back to its own slot after
+   a short conversation, llama-server still has its own checkpoint at the end of the start and
+   resumes from it, so nothing is loaded at all. The plugin loads a snapshot only when another
+   agent or job has used the slot, the conversation was long enough that llama-server may have
+   dropped that checkpoint, or llama-server turned out not to have it. Writes are rarer still: once
+   per distinct start, never on an ordinary conversation.
+4. **Freshness, so the right starts stay.** A start is saved the second time it's seen, so something
    that runs once never takes a place. Each load adds 1 to a snapshot's freshness, which halves every
    day; when the library is full, the least fresh snapshot is overwritten. The agents you use every
    day keep their places.
-
-4. **Ready before you ask.** When a conversation ends, its start can be loaded straight back into
-   the slot while nothing is happening, so the next conversation continues from the slot with no
-   load at all. Other plugins trigger this when they know a conversation is over (a smart-speaker
+5. **Ready before you ask.** When a conversation ends after a long run, its start can be loaded
+   straight back into the slot while nothing is happening, so the next conversation continues from
+   the slot with no load at all. Other plugins trigger this when they know a conversation is over (a smart-speaker
    plugin calls it on hang-up), and the plugin does it itself when Hermes reports a session ended.
 
 Everything is decided per request and fails safe: if anything goes wrong, the request goes ahead
@@ -193,6 +198,8 @@ llama_cache:
   max_snapshots: 8       # per server; the least fresh is overwritten when full
   half_life_hours: 24    # how fast freshness fades
   save_after_seen: 2     # save a new start the 2nd time it's seen
+  checkpoint_calls: 8    # after fewer model calls than this, trust llama-server's own checkpoint
+                         # (keep it well under --ctx-checkpoints, default 32; 0 always loads)
 ```
 
 ## Commands
@@ -224,14 +231,27 @@ Before every request an agent sends to a pinned slot:
    start. `/tokenize` must confirm its tokens are exactly the first tokens of the full prompt, or
    nothing is cached. The fingerprint also covers the model file, the server build and the context
    size, so a snapshot is never loaded into a different model.
-3. **In the library:** `/slots/{id}?action=restore` loads it, and the request carries on from there.
-4. **Not in the library:** the sighting is counted. On the second, the start is processed alone
+3. **Can llama-server resume by itself?** The same agent's last request ran on this slot, nothing
+   else has run there since, its opening (start and date) was the same, and fewer than
+   `checkpoint_calls` model calls have run since the slot last held just the start. Then
+   llama-server still has its checkpoint at the end of the start: nothing is loaded (`resumed`).
+   Afterwards the reply's cached-token count is checked: if llama-server didn't in fact reuse the
+   start, the slot isn't trusted again until it has been loaded.
+4. **In the library:** `/slots/{id}?action=restore` loads it, and the request carries on from there.
+5. **Not in the library:** the sighting is counted. On the second, the start is processed alone
    (`/completion` with nothing to generate), saved with `/slots/{id}?action=save`, and the request
    carries on from it. The start had to be read for that request anyway, so saving costs only the
    write.
 
+**Several agents, one slot.** The plugins don't need to know about each other. llama-server numbers
+every job it runs, and `/slots` reports each slot's latest. After each of its requests the plugin
+notes that number; if it has moved by the next request, something else used the slot (another
+agent, a background job, another program altogether) and the slot isn't trusted. Agents in one
+Hermes gateway share the plugin's notes, and requests to one slot are taken one at a time.
+
 After a conversation ends, `reload_last_start(platform)` loads that platform's last start back into
-its slot in the background, unless the slot is busy. The slot is then marked as holding it, so the
+its slot in the background, unless the slot is busy, or llama-server can resume by itself (step 3)
+and the load would be wasted. The slot is then marked as holding it, so the
 next conversation's first request goes straight through (`preloaded`); if anything ran on the slot
 in between, or the start has changed, it falls back to loading or counting as above. Other plugins
 can call it:
@@ -256,7 +276,8 @@ Log lines are in each agent's `logs/agent.log`, all starting `llama-cache:`.
 | No `llama-cache:` lines at all | `hermes plugins list` (with `-p <agent>`) should show `llama-cache` enabled; restart the gateway after enabling. Check the agent's provider has an `id_slot` |
 | `off for http://...: llama-server won't save slots` | Start llama-server with `--slot-save-path DIR` |
 | `off for http://...: no llama-server slots endpoint` | The provider isn't llama-server, or it was started with `--no-slots` |
-| `reloaded the start of ... ready for the next conversation` | A conversation ended and its start went back into the slot: the next one starts instantly. Nothing to fix |
+| `reloaded the start of ... ready for the next conversation` | A long conversation ended and its start went back into the slot: the next one starts instantly. Nothing to fix |
+| `llama-server no longer had this start in slot N` | llama-server had dropped its checkpoint sooner than expected; the next conversation loads the start. If it's frequent, lower `checkpoint_calls` |
 | `couldn't load hermes-llama-cache-N.bin (...)`, then normal again | The file was missing or from an old server; the plugin forgot it and saves the start again on its next sightings. Normal after changing model or llama.cpp build |
 | `prompt start changed (system prompt) for ...` | The agent's start differs from last time, so it's read in full (and saved again on its second sighting). Normal once after a restart, or a settings, skills or memory-note change. On every conversation means something puts per-conversation text in the system prompt: check that `privacy.redact_pii` is on and that no plugin adds per-session text |
 | Still slow on the first message after a quiet spell | `hermes llama-cache status`: if the agent isn't listed, its start hasn't been seen twice yet, or was pushed out by fresher ones; raise `max_snapshots` |

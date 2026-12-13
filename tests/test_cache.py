@@ -1,4 +1,4 @@
-"""The decision before each request: continue, load, count or save. A fake llama-server."""
+"""The decision before each request: continue, trust llama-server, load, count or save. A fake server."""
 
 import pytest
 
@@ -7,6 +7,7 @@ from conftest import plugin
 cache_mod = plugin("cache")
 library = plugin("library")
 llama = plugin("llama")
+URL = "http://llama:8080/v1"
 
 
 class FakeServer:
@@ -20,15 +21,15 @@ class FakeServer:
         return {"id": slot_id, "id_task": self.task, "is_processing": False}
 
     def restore(self, slot_id, filename):
-        self.calls.append(("restore", filename))
+        self.calls.append("restore")
         return {"n_restored": self.files[filename]}
 
     def prefill(self, slot_id, prompt):
-        self.calls.append(("prefill", len(prompt)))
+        self.calls.append("prefill")
         return {}
 
     def save(self, slot_id, filename):
-        self.calls.append(("save", filename))
+        self.calls.append("save")
         self.files[filename] = 42
         return {"n_saved": 42, "n_written": 1000}
 
@@ -38,80 +39,161 @@ def setup(tmp_path, monkeypatch):
     c = cache_mod.Cache(library.Library(tmp_path / "index.json"))
     fake = FakeServer()
     monkeypatch.setattr(c, "_server", lambda root: fake)
-    monkeypatch.setattr(cache_mod, "render_start", lambda server, start, tools, options: ("START" + str(len(start)), 42))
-    monkeypatch.setattr(c, "settings", lambda: library.Settings(save_after_seen=2))
+    monkeypatch.setattr(cache_mod, "render_start", lambda server, start, tools, options: (str(start), 42))
+    monkeypatch.setattr(c, "settings", lambda: library.Settings(save_after_seen=2, checkpoint_calls=8))
     return c, fake
 
 
-def req(*turns, slot=1):
+def req(*turns, day="Sunday"):
     msgs = [{"role": "system", "content": "You are helpful."},
-            {"role": "user", "content": "<session_context>\nDate\n</session_context>"}]
+            {"role": "user", "content": "<session_context>\nskills\n</session_context>"},
+            {"role": "user", "content": f"<session_date>\nConversation started: {day}\n</session_date>"}]
     msgs += [{"role": r, "content": t} for r, t in turns]
     return {"messages": msgs, "tools": [{"type": "function", "function": {"name": "x"}}],
-            "extra_body": {"id_slot": slot}}
+            "extra_body": {"id_slot": 1}}
 
 
-def run(c, fake, request, session="s1"):
-    out = c.prepare(request, base_url="http://llama:8080/v1", session_id=session)
+def run(c, fake, request, session, usage=None):
+    out = c.prepare(request, base_url=URL, session_id=session, platform="voice")
     fake.task += 1  # the request runs on the slot
-    c.after_request(session_id=session)
+    c.after_request(session_id=session, usage=usage)
     return out
 
 
-def test_new_starts_are_counted_then_saved_then_loaded(setup):
+def saved(c, fake):
+    """Two conversations: the start is seen, then saved."""
+    assert run(c, fake, req(("user", "a")), "s1") == "seen"
+    fake.task += 1  # something else ran, so the second one can't simply resume
+    assert run(c, fake, req(("user", "b")), "s2") == "saved"
+    fake.calls.clear()
+
+
+def test_new_start_is_counted_then_saved(setup):
     c, fake = setup
-    assert run(c, fake, req(("user", "hi"))) == "seen"
-    assert run(c, fake, req(("user", "hello again")), "s2") == "saved"
-    assert [k for k, _ in fake.calls] == ["prefill", "save"]
-    assert run(c, fake, req(("user", "third")), "s3") == "restored"
+    assert run(c, fake, req(("user", "a")), "s1") == "seen"
+    fake.task += 1
+    assert run(c, fake, req(("user", "b")), "s2") == "saved"
+    assert fake.calls == ["prefill", "save"]
+
+
+def test_short_conversations_on_their_own_slot_need_no_load(setup):
+    c, fake = setup
+    saved(c, fake)
+    assert run(c, fake, req(("user", "c")), "s3") == "resumed"
+    assert run(c, fake, req(("user", "d")), "s4") == "resumed"
+    assert fake.calls == []  # nothing read from disk
 
 
 def test_continuing_a_conversation_does_nothing(setup):
     c, fake = setup
-    run(c, fake, req(("user", "hi")))
-    assert run(c, fake, req(("user", "hi"), ("assistant", "hey"), ("user", "more"))) == "continue"
+    saved(c, fake)
+    run(c, fake, req(("user", "c")), "s3")
+    assert run(c, fake, req(("user", "c"), ("assistant", "hey"), ("user", "more")), "s3") == "continue"
+    assert fake.calls == []
 
 
-def test_someone_else_using_the_slot_means_load_again(setup):
+def test_someone_else_on_the_slot_means_load(setup):
     c, fake = setup
-    run(c, fake, req(("user", "a")), "s1")
-    run(c, fake, req(("user", "b")), "s2")             # saved
-    run(c, fake, req(("user", "c")), "s3")             # loaded, conversation continues from here
-    fake.task += 1                                      # a background job used the slot
+    saved(c, fake)
+    fake.task += 1  # another agent or a background job
+    assert run(c, fake, req(("user", "c")), "s3") == "restored"
+    fake.task += 1  # ...and again, mid-conversation
     assert run(c, fake, req(("user", "c"), ("assistant", "d"), ("user", "e")), "s3") == "restored"
+
+
+def test_after_enough_calls_the_checkpoint_isnt_trusted(setup):
+    c, fake = setup
+    saved(c, fake)
+    turns = [("user", "q")]
+    for i in range(8):
+        run(c, fake, req(*turns), "long")
+        turns += [("assistant", f"r{i}"), ("user", f"q{i}")]
+    assert run(c, fake, req(("user", "new")), "s9") == "restored"
+    assert run(c, fake, req(("user", "newer")), "s10") == "resumed"  # the load started the count again
+
+
+def test_a_new_day_means_load(setup):
+    c, fake = setup
+    saved(c, fake)
+    assert run(c, fake, req(("user", "c"), day="Monday"), "s3") == "restored"
+
+
+def test_a_wrong_guess_is_noticed_and_corrected(setup):
+    c, fake = setup
+    saved(c, fake)
+    assert run(c, fake, req(("user", "c")), "s3", usage={"cache_read_tokens": 0}) == "resumed"
+    assert run(c, fake, req(("user", "d")), "s4") == "restored"
+
+
+def test_reload_is_skipped_after_a_short_conversation(setup):
+    c, fake = setup
+    saved(c, fake)
+    run(c, fake, req(("user", "c")), "s3")
+    assert c._reload(c._last_start["voice"], 0) == "not needed"
+    assert fake.calls == []
+
+
+def test_reload_after_a_long_conversation_then_nothing_to_load(setup):
+    c, fake = setup
+    saved(c, fake)
+    turns = [("user", "q")]
+    for i in range(8):
+        run(c, fake, req(*turns), "long")
+        turns += [("assistant", f"r{i}"), ("user", f"q{i}")]
+    assert c._reload(c._last_start["voice"], 0) == "reloaded"
+    c.after_request(session_id="long")  # a late hook must not undo the reload
+    assert run(c, fake, req(("user", "next")), "s9") == "preloaded"
+    assert fake.calls == ["restore"]
+
+
+def test_reloaded_start_never_mistaken_for_a_changed_one(setup, monkeypatch):
+    c, fake = setup
+    saved(c, fake)
+    fake.task += 1
+    c._reload(c._last_start["voice"], 0)
+    changed = req(("user", "next"))
+    changed["messages"][1]["content"] = "<session_context>\nnew skills\n</session_context>"
+    assert run(c, fake, changed, "s3") == "seen"
 
 
 def test_unpinned_requests_are_left_alone(setup):
     c, fake = setup
     r = req(("user", "hi"))
     r["extra_body"] = {}
-    assert c.prepare(r, base_url="http://llama:8080/v1", session_id="x") == ""
+    assert c.prepare(r, base_url=URL, session_id="x") == ""
 
 
 def test_a_failed_load_drops_the_snapshot(setup):
     c, fake = setup
-    run(c, fake, req(("user", "a")), "s1")
-    run(c, fake, req(("user", "b")), "s2")
-    fake.files = {k: 7 for k in fake.files}             # wrong size on the server
+    saved(c, fake)
+    fake.files = {k: 7 for k in fake.files}  # wrong size on the server
+    fake.task += 1
     assert run(c, fake, req(("user", "c")), "s3") == ""
     assert c.library.snapshot()["servers"]["http://llama:8080"]["entries"] == {}
 
 
-def test_server_without_slot_saving_turns_the_cache_off(setup, monkeypatch):
+def test_server_without_slot_saving_turns_the_cache_off(setup):
     c, fake = setup
     def refuse(slot_id, filename):
         raise llama.LlamaError("POST /slots: HTTP 501 not supported", 501)
     fake.save = refuse
     run(c, fake, req(("user", "a")), "s1")
+    fake.task += 1
     assert run(c, fake, req(("user", "b")), "s2") == ""
-    assert run(c, fake, req(("user", "c")), "s3") == ""   # off now: not even counted
     assert c._off
 
 
-def test_start_messages():
+def test_nothing_to_reload_for_an_unknown_platform(setup):
+    c, fake = setup
+    assert c.reload_last_start("nowhere") is None
+
+
+def test_start_and_opening_messages():
     msgs = req(("user", "hi"))["messages"]
     assert cache_mod.start_messages(msgs) == msgs[:2]
-    assert cache_mod.start_messages([{"role": "system", "content": "s"}, {"role": "user", "content": "q"}]) == [{"role": "system", "content": "s"}]
+    assert cache_mod.opening_messages(msgs) == msgs[:3]
+    plain = [{"role": "system", "content": "s"}, {"role": "user", "content": "q"}]
+    assert cache_mod.start_messages(plain) == plain[:1] == cache_mod.opening_messages(plain)
 
 
 @pytest.mark.parametrize("common, cut", [
@@ -122,44 +204,3 @@ def test_start_messages():
 ])
 def test_cut_before_header(common, cut):
     assert llama.cut_before_header(common) == cut
-
-
-def test_reload_after_a_conversation_then_the_next_one_needs_nothing(setup):
-    c, fake = setup
-    r = lambda text: req(("user", text))
-    c.prepare(r("a"), base_url="http://llama:8080/v1", session_id="s1", platform="voice"); fake.task += 1
-    c.prepare(r("b"), base_url="http://llama:8080/v1", session_id="s2", platform="voice"); fake.task += 1  # saved
-    c.after_request(session_id="s2")
-    fake.calls.clear()
-    assert c._reload(c._last_start["voice"], 0) == "reloaded"
-    assert [k for k, _ in fake.calls] == ["restore"]
-    c.after_request(session_id="s2")                 # a late hook must not undo the reload
-    assert c.prepare(r("next"), base_url="http://llama:8080/v1", session_id="s3", platform="voice") == "preloaded"
-    assert [k for k, _ in fake.calls] == ["restore"]  # nothing loaded again
-
-
-def test_reloaded_slot_used_by_something_else_loads_again(setup):
-    c, fake = setup
-    r = lambda text: req(("user", text))
-    c.prepare(r("a"), base_url="http://llama:8080/v1", session_id="s1", platform="voice"); fake.task += 1
-    c.prepare(r("b"), base_url="http://llama:8080/v1", session_id="s2", platform="voice"); fake.task += 1
-    c._reload(c._last_start["voice"], 0)
-    fake.task += 1                                    # another job ran on the slot
-    assert c.prepare(r("next"), base_url="http://llama:8080/v1", session_id="s3", platform="voice") == "restored"
-
-
-def test_reload_never_mistakes_a_changed_start_for_a_continuation(setup, monkeypatch):
-    c, fake = setup
-    r = lambda text: req(("user", text))
-    c.prepare(r("a"), base_url="http://llama:8080/v1", session_id="s1", platform="voice"); fake.task += 1
-    c.prepare(r("b"), base_url="http://llama:8080/v1", session_id="s2", platform="voice"); fake.task += 1
-    c._reload(c._last_start["voice"], 0)
-    changed = req(("user", "next"))
-    changed["messages"][1]["content"] = "<session_context>\nA new day\n</session_context>"
-    monkeypatch.setattr(cache_mod, "render_start", lambda server, start, tools, options: ("NEW START", 50))
-    assert c.prepare(changed, base_url="http://llama:8080/v1", session_id="s3", platform="voice") == "seen"
-
-
-def test_nothing_to_reload_for_an_unknown_platform(setup):
-    c, fake = setup
-    assert c.reload_last_start("nowhere") is None

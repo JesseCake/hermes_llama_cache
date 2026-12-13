@@ -59,6 +59,9 @@ def start_messages(messages: list) -> list:
     return out
 
 
+PARK_KEEP_S = 6 * 3600  # a conversation parked longer than this is assumed finished
+
+
 def opening_messages(messages: list) -> list:
     """Everything before the conversation's first real message: the start plus the date message. Where
     a new conversation parts from the last one, so where llama-server needs a checkpoint to resume."""
@@ -102,6 +105,7 @@ class Cache:
         self._settings: dict[str, tuple] = {}
         self._last_start: dict[str, tuple] = {}        # platform -> (root, slot, key) of its last start
         self._session_platform: dict[str, str] = {}    # session id -> platform
+        self._parked: list[dict] = []                  # conversations saved when another agent took their slot
 
     # ── hooks ────────────────────────────────────────────────────────────────
 
@@ -131,6 +135,10 @@ class Cache:
             info = None
         rec["task"] = (info or {}).get("id_task")
         rec.pop("pending", None)
+        if usage:
+            total = (usage.get("prompt_tokens") or 0) + (usage.get("output_tokens") or 0)
+            if total:
+                rec["tokens"] = total
         cached = (usage or {}).get("cache_read_tokens")
         if pending.get("trusted") and isinstance(cached, int) and cached < 0.9 * pending["start_tokens"]:
             rec["distrust"] = True
@@ -164,6 +172,16 @@ class Cache:
                     and sig[:len(rec["sig"])] == rec["sig"]):
                 return self._ran(root, slot, session_id, sig, rec["anchor"], rec["calls"], "continue",
                                  keep=rec)
+            owner = "/".join(x for x in (_profile(), platform) if x) or "agent"
+            parked = self._find_parked(root, slot, session_id, sig)
+            if ours and rec.get("owner") and rec["owner"] != owner and not rec.get("start"):
+                self._park(server, root, slot, rec, settings, keep=parked)
+            if parked:
+                done = self._unpark(server, root, slot, parked)
+                if done:
+                    rec = dict(parked["rec"])
+                    return self._ran(root, slot, session_id, sig, rec["anchor"], rec["calls"], done,
+                                     keep=rec, owner=owner)
             start = start_messages(messages)
             if not start:
                 return ""
@@ -173,13 +191,14 @@ class Cache:
                 self._last_start[platform] = (root, slot, key)
                 self._session_platform[session_id or ""] = platform
             if ours and rec.get("start") == key:
-                return self._ran(root, slot, session_id, sig, anchor, 0, "preloaded")
+                return self._ran(root, slot, session_id, sig, anchor, 0, "preloaded", owner=owner,
+                                 start_tokens=tokens)
             if (ours and not rec.get("start") and not rec.get("distrust") and rec.get("anchor") == anchor
                     and rec["calls"] < settings.checkpoint_calls):
                 # Same opening, short conversations since, nothing else on the slot: llama-server's own
                 # checkpoint at the end of the opening is still there. No load needed.
                 return self._ran(root, slot, session_id, sig, anchor, rec["calls"], "resumed",
-                                 trusted=tokens)
+                                 trusted=tokens, owner=owner, start_tokens=tokens)
             entry = self.library.lookup(root, key)
             label = "/".join(x for x in (_profile(), platform) if x) or "agent"
             if entry:
@@ -189,20 +208,84 @@ class Cache:
             else:
                 done = self._save(server, root, slot, key, text, tokens, label, settings)
             # After a load or save the count starts again; otherwise this is the slot's first known use.
-            return self._ran(root, slot, session_id, sig, anchor, 0, done or "")
+            return self._ran(root, slot, session_id, sig, anchor, 0, done or "", owner=owner,
+                             start_tokens=tokens)
 
     def _ran(self, root: str, slot: int, session_id: str, sig: list, anchor: str, calls: int, done: str,
-             keep: Optional[dict] = None, trusted: int = 0) -> str:
+             keep: Optional[dict] = None, trusted: int = 0, owner: str = "", start_tokens: int = 0) -> str:
         """Record that our request is about to run on the slot."""
         rec = keep if keep is not None else {}
-        rec.update({"sig": sig, "anchor": anchor, "calls": calls + 1, "start": None})
+        rec.update({"sig": sig, "anchor": anchor, "calls": calls + 1, "start": None,
+                    "session": session_id or ""})
+        if owner:
+            rec["owner"] = owner
+        if start_tokens:
+            rec["start_tokens"] = start_tokens
         if keep is None:
             rec["task"] = None
+            rec.pop("tokens", None)
         pending = {"root": root, "slot": slot, "trusted": bool(trusted), "start_tokens": trusted}
         rec["pending"] = pending
         self._slots[(root, slot)] = rec
         self._pending[session_id or ""] = pending
         return done
+
+    # ── parking a conversation when another agent takes its slot ─────────────
+
+    def _find_parked(self, root: str, slot: int, session_id: str, sig: list) -> Optional[dict]:
+        now = time.time()
+        self._parked = [p for p in self._parked if now - p["at"] < PARK_KEEP_S]
+        for p in self._parked:
+            psig = p["rec"]["sig"]
+            if (p["root"] == root and p["slot"] == slot and p["session"] == (session_id or "")
+                    and sig[:len(psig)] == psig):
+                return p
+        return None
+
+    def _park(self, server: Server, root: str, slot: int, rec: dict, settings: Settings,
+              keep: Optional[dict] = None) -> None:
+        """Another agent is about to use this slot: save the conversation in it first, if it's long
+        enough that reading it again would hurt. One of a few reused files; never the one *keep*
+        (about to be loaded) is in."""
+        said = (rec.get("tokens") or 0) - (rec.get("start_tokens") or 0)
+        if settings.park_files <= 0 or said < settings.park_min_tokens:
+            return
+        names = [f"{self.library.prefix}park-{i}.bin" for i in range(settings.park_files)]
+        used = {p["file"]: p for p in self._parked if p["root"] == root}
+        free = [n for n in names if n not in used]
+        if not free:
+            choices = sorted((p for p in used.values() if p is not keep), key=lambda p: p["at"])
+            if not choices:
+                return
+            free = [choices[0]["file"]]
+        file = free[0]
+        t = time.monotonic()
+        try:
+            out = server.save(slot, file)
+        except LlamaError as exc:
+            logger.warning("llama-cache: couldn't save the conversation in slot %d (%s)", slot, exc)
+            return
+        self._parked = [p for p in self._parked if not (p["root"] == root and p["file"] == file)
+                        and p["session"] != rec.get("session")]
+        self._parked.append({"root": root, "slot": slot, "file": file, "session": rec.get("session", ""),
+                             "rec": {k: v for k, v in rec.items() if k not in ("pending", "task")},
+                             "tokens": out.get("n_saved"), "at": time.time()})
+        logger.info("llama-cache: another agent needs slot %d; saved %s's conversation (%s tokens) as %s "
+                    "in %.2f s", slot, rec.get("owner"), out.get("n_saved"), file, time.monotonic() - t)
+
+    def _unpark(self, server: Server, root: str, slot: int, parked: dict) -> str:
+        self._parked.remove(parked)
+        t = time.monotonic()
+        try:
+            out = server.restore(slot, parked["file"])
+        except LlamaError as exc:
+            logger.warning("llama-cache: couldn't load the saved conversation %s (%s)", parked["file"], exc)
+            return ""
+        if parked.get("tokens") and out.get("n_restored") != parked["tokens"]:
+            return ""
+        logger.info("llama-cache: loaded %s's conversation back into slot %d (%s tokens) in %.2f s",
+                    parked["rec"].get("owner"), slot, out.get("n_restored"), time.monotonic() - t)
+        return "unparked"
 
     def _restore(self, server: Server, root: str, slot: int, key: str, entry: dict, settings: Settings) -> str:
         t = time.monotonic()

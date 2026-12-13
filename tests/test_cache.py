@@ -218,3 +218,75 @@ def test_every_copy_of_the_plugin_shares_one_cache():
     two = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(two)
     assert two.CACHE is cache_mod.CACHE
+
+
+# ── parking a conversation when another agent takes its slot ──────────────────
+
+LONG = {"prompt_tokens": 9000, "output_tokens": 200, "cache_read_tokens": 8000}
+
+
+def turn(c, fake, platform, session, *turns, usage=None):
+    out = c.prepare(req(*turns), base_url=URL, session_id=session, platform=platform)
+    fake.task += 1
+    c.after_request(session_id=session, usage=usage)
+    return out
+
+
+def test_long_conversation_is_saved_before_another_agent_and_comes_back(setup):
+    c, fake = setup
+    turn(c, fake, "desktop", "me", ("user", "research this"), usage=LONG)
+    fake.calls.clear()
+    turn(c, fake, "dean", "dean1", ("user", "hello"))
+    assert fake.calls[0] == "save" and "hermes-llama-cache-park-0.bin" in fake.files
+    fake.calls.clear()
+    out = turn(c, fake, "desktop", "me", ("user", "research this"), ("assistant", "done"), ("user", "more"))
+    assert out == "unparked" and fake.calls == ["restore"]
+    assert c._parked == []  # used once; dean's conversation was short, so not saved
+
+
+def test_short_conversation_is_not_saved(setup):
+    c, fake = setup
+    turn(c, fake, "desktop", "me", ("user", "hi"), usage={"prompt_tokens": 400, "output_tokens": 20})
+    fake.calls.clear()
+    turn(c, fake, "dean", "dean1", ("user", "hello"))
+    assert not any("park" in f for f in fake.files)
+
+
+def test_same_agent_starting_over_saves_nothing(setup):
+    c, fake = setup
+    turn(c, fake, "desktop", "me", ("user", "research this"), usage=LONG)
+    fake.calls.clear()
+    turn(c, fake, "desktop", "me-again", ("user", "new topic"))
+    assert not any("park" in f for f in fake.files)
+
+
+def test_two_long_conversations_take_turns(setup):
+    c, fake = setup
+    turn(c, fake, "desktop", "me", ("user", "mine"), usage=LONG)
+    turn(c, fake, "dean", "dean1", ("user", "his"), usage=LONG)          # mine saved
+    fake.calls.clear()
+    out = turn(c, fake, "desktop", "me", ("user", "mine"), ("assistant", "a"), ("user", "b"), usage=LONG)
+    assert out == "unparked"
+    assert fake.calls == ["save", "restore"]                             # his saved, mine back
+    assert {p["session"] for p in c._parked} == {"dean1"}
+    fake.calls.clear()
+    out = turn(c, fake, "dean", "dean1", ("user", "his"), ("assistant", "x"), ("user", "y"))
+    assert out == "unparked" and fake.calls == ["save", "restore"]
+
+
+def test_something_else_on_the_slot_first_means_nothing_to_save(setup):
+    c, fake = setup
+    turn(c, fake, "desktop", "me", ("user", "mine"), usage=LONG)
+    fake.task += 1                                                        # a side job ran
+    fake.calls.clear()
+    turn(c, fake, "dean", "dean1", ("user", "his"))
+    assert not any("park" in f for f in fake.files)
+
+
+def test_parking_can_be_turned_off(setup, monkeypatch):
+    c, fake = setup
+    monkeypatch.setattr(c, "settings", lambda: library.Settings(save_after_seen=2, park_files=0))
+    turn(c, fake, "desktop", "me", ("user", "mine"), usage=LONG)
+    fake.calls.clear()
+    turn(c, fake, "dean", "dean1", ("user", "his"))
+    assert not any("park" in f for f in fake.files)

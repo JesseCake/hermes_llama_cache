@@ -32,6 +32,8 @@ class Settings:
     half_life_hours: float = 24.0
     save_after_seen: int = 2
     checkpoint_calls: int = 8   # trust llama-server's own checkpoint for fewer calls than this since a load
+    park_min_tokens: int = 3000  # save a conversation before another agent takes its slot, if it's this long
+    park_files: int = 2          # reused files for those (0 turns it off)
 
     @classmethod
     def from_config(cls, cfg: Optional[dict]) -> "Settings":
@@ -43,6 +45,8 @@ class Settings:
             s.half_life_hours = max(0.1, float(cfg.get("half_life_hours", s.half_life_hours)))
             s.save_after_seen = max(1, int(cfg.get("save_after_seen", s.save_after_seen)))
             s.checkpoint_calls = max(0, int(cfg.get("checkpoint_calls", s.checkpoint_calls)))
+            s.park_min_tokens = max(0, int(cfg.get("park_min_tokens", s.park_min_tokens)))
+            s.park_files = max(0, int(cfg.get("park_files", s.park_files)))
         return s
 
 
@@ -56,8 +60,9 @@ def decayed(score: float, at: float, now: float, half_life_h: float) -> float:
 
 
 class Library:
-    def __init__(self, path: Optional[Path] = None):
+    def __init__(self, path: Optional[Path] = None, prefix: str = FILE_PREFIX):
         self.path = path or cache_dir() / "index.json"
+        self.prefix = prefix  # file names on the server; tests use their own
 
     @contextlib.contextmanager
     def _locked(self) -> Iterator[dict]:
@@ -106,7 +111,7 @@ class Library:
             entries = self._server(data, root)["entries"]
             used = {e["file"] for e in entries.values()}
             for i in range(settings.max_snapshots):
-                name = f"{FILE_PREFIX}{i}.bin"
+                name = f"{self.prefix}{i}.bin"
                 if name not in used:
                     return name, None
             victim = min(entries, key=lambda k: decayed(entries[k]["score"], entries[k]["scored_at"], now,

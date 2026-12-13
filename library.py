@@ -1,13 +1,15 @@
-"""The snapshot library: which prompt starts are saved on which server, and how fresh each one is.
+"""The library: which prompt starts are saved on which server, how fresh each is, what each slot holds.
 
 Each snapshot is a slot state llama-server saved to a file in its ``--slot-save-path``. The server
-can't delete those files, so a fixed set of names is reused: when the library is full, the snapshot
-with the lowest freshness is overwritten. Freshness rises by 1 each time a snapshot is used and
-halves every ``half_life_hours``, so what's used daily stays and a one-off fades out. A new start is
-only saved once it's been seen ``save_after_seen`` times, so a single run never pushes anything out.
+can't delete those files, so a fixed set of names is reused (``hermes-llama-cache-0.bin`` up to
+``max_snapshots``): when the library is full, the snapshot with the lowest freshness is overwritten.
+Freshness rises by 1 each time a snapshot is used and halves every ``half_life_hours``, so what's used
+daily stays and a one-off fades out first. A new start is saved after its first request by default;
+``save_after_seen`` above 1 waits for more sightings first.
 
 The index lives on this machine (one JSON file, locked while it's changed), shared by every profile
-and the command line.
+and the command line. Per server it holds ``entries`` (saved starts), ``seen`` (sightings of starts
+not saved yet) and ``slots`` (the record of what's in each slot; see cache.py ``_ran``).
 """
 
 from __future__ import annotations
@@ -27,6 +29,8 @@ SEEN_FORGET_S = 7 * 24 * 3600  # a start seen once and not again within a week s
 
 @dataclass
 class Settings:
+    """A profile's ``llama_cache`` settings; see the README for each."""
+
     enabled: bool = True
     max_snapshots: int = 8
     half_life_hours: float = 24.0
@@ -37,6 +41,7 @@ class Settings:
 
     @classmethod
     def from_config(cls, cfg: Optional[dict]) -> "Settings":
+        """From the ``llama_cache`` section of config.yaml; bad values fall back to the defaults."""
         cfg = cfg if isinstance(cfg, dict) else {}
         s = cls()
         with contextlib.suppress(TypeError, ValueError):
@@ -51,15 +56,19 @@ class Settings:
 
 
 def cache_dir() -> Path:
+    """Where the index lives: ``~/.cache/hermes-llama-cache`` (or under ``$XDG_CACHE_HOME``)."""
     base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
     return Path(base) / "hermes-llama-cache"
 
 
 def decayed(score: float, at: float, now: float, half_life_h: float) -> float:
+    """*score* as of *now*, given it was *score* at time *at* and halves every *half_life_h* hours."""
     return score * 0.5 ** (max(0.0, now - at) / (half_life_h * 3600))
 
 
 class Library:
+    """The index file. Every method takes the lock, so profiles and the command can share it."""
+
     def __init__(self, path: Optional[Path] = None, prefix: str = FILE_PREFIX):
         self.path = path or cache_dir() / "index.json"
         self.prefix = prefix  # file names on the server; tests use their own
@@ -82,12 +91,14 @@ class Library:
 
     @staticmethod
     def _server(data: dict, root: str) -> dict:
+        """One server's part of the index, created on first use."""
         srv = data["servers"].setdefault(root, {})
         srv.setdefault("entries", {})
         srv.setdefault("seen", {})
         return srv
 
     def lookup(self, root: str, key: str) -> Optional[dict]:
+        """The saved start *key* on server *root*: file, tokens, size, label, freshness; or None."""
         with self._locked() as data:
             entry = self._server(data, root)["entries"].get(key)
             return dict(entry) if entry else None
@@ -125,6 +136,7 @@ class Library:
             return dict(rec) if rec else None
 
     def set_slot_record(self, root: str, slot: int, rec: Optional[dict]) -> None:
+        """Write (or with None, drop) the slot's record; only the fields worth keeping across restarts."""
         keep = ("key", "anchor", "task", "calls", "owner", "session", "tokens", "start_tokens", "start")
         with self._locked() as data:
             slots = self._server(data, root).setdefault("slots", {})
@@ -135,6 +147,7 @@ class Library:
 
     def add(self, root: str, key: str, file: str, tokens: int, size: int, label: str,
             now: Optional[float] = None) -> None:
+        """Record a newly saved start in *file*, replacing whatever that file held before."""
         now = time.time() if now is None else now
         with self._locked() as data:
             srv = self._server(data, root)
@@ -145,6 +158,7 @@ class Library:
             srv["seen"].pop(key, None)
 
     def used(self, root: str, key: str, settings: Settings, now: Optional[float] = None) -> None:
+        """A saved start was loaded: its freshness goes up by 1."""
         now = time.time() if now is None else now
         with self._locked() as data:
             e = self._server(data, root)["entries"].get(key)
@@ -154,15 +168,18 @@ class Library:
                 e["hits"] = e.get("hits", 0) + 1
 
     def forget(self, root: str, key: str) -> None:
+        """Drop a saved start (its file was missing or wrong); the file name is free to reuse."""
         with self._locked() as data:
             self._server(data, root)["entries"].pop(key, None)
 
     def clear(self) -> int:
+        """Forget everything; returns how many saved starts there were. Files stay until reused."""
         with self._locked() as data:
             n = sum(len(s.get("entries", {})) for s in data["servers"].values())
             data["servers"] = {}
             return n
 
     def snapshot(self) -> dict:
+        """A copy of the whole index, for the status command."""
         with self._locked() as data:
             return json.loads(json.dumps(data))

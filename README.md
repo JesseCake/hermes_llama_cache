@@ -60,12 +60,13 @@ assistant that answers in under a second and one that goes quiet for half a minu
    in a slot that something else has used since, its start is loaded back from the file in
    0.2-0.5 s instead of being read again. However the slot was used in between, only the new
    conversation is processed.
-3. **Reading from disk only when it helps.** When the same agent comes back to its own slot after
-   a short conversation, llama-server still has its own checkpoint at the end of the start and
-   resumes from it, so nothing is loaded at all. The plugin loads a snapshot only when another
-   agent or job has used the slot, the conversation was long enough that llama-server may have
-   dropped that checkpoint, or llama-server turned out not to have it. Writes are rarer still: once
-   per distinct start, never on an ordinary conversation.
+3. **Reading from disk only when it helps.** A conversation that simply carries on is left to
+   llama-server: nothing is loaded or saved. When the same agent starts a new conversation in its own
+   slot after a short one, llama-server still has its checkpoint at the end of the start and resumes
+   from it, so again nothing is loaded. The plugin loads a snapshot only when another agent or job
+   has used the slot, the last conversation was long enough that llama-server may have dropped that
+   checkpoint, or llama-server turned out not to have it. Writes are rarer still: once per distinct
+   start, never on an ordinary conversation.
 4. **Read once, saved straight after.** A start the library doesn't have is read by llama-server
    with the conversation's first request, as it would be anyway, and the slot is saved right after
    that request. llama-server checkpoints the message boundaries as it reads, so the saved file
@@ -126,10 +127,16 @@ mkdir -p ~/llama-slots
 llama-server -m model.gguf ... --slot-save-path ~/llama-slots
 ```
 
-Snapshots are about 25-30 KB per token on Qwen 3.5/4 A3B models (a 10,856-token start saved as
-277 MB), so a library of 8 needs a few GB. Saving and loading takes a fraction of a second from an
-SSD. The files are named `hermes-llama-cache-0.bin` to `-7.bin` and reused; nothing else in the
-folder is touched.
+Snapshots are about 25-30 KB per token on Qwen 3.5/4 A3B models (a 12,700-token start saves as
+290-360 MB). Saving and loading takes under a second from an SSD. The plugin only ever uses a fixed
+set of names and overwrites them in turn, so nothing piles up; nothing else in the folder is touched:
+
+| Files | How many | Size each | Overwritten when |
+| --- | --- | --- | --- |
+| `hermes-llama-cache-0.bin` ... | up to `max_snapshots` (8) | the start, 250-400 MB | the library is full: the least fresh goes |
+| `hermes-llama-cache-park-0.bin` ... | up to `park_files` (2) | the whole conversation: 0.6-1 GB for 15-45K tokens | all are in use: the oldest goes |
+
+So with the defaults the folder levels off at a few GB, more if very long conversations get saved.
 
 ### Example: a RAM-limited board
 
@@ -192,8 +199,12 @@ custom_providers:
 Requests without an `id_slot` are left alone (the byte-stable start still helps them). Pinning also
 stops an unpinned agent landing in another agent's slot and wiping its cache.
 
-Set background tasks to the shared slot too, so they never touch a dedicated one, for example
-`auxiliary.<task>.extra_body.id_slot: 0` in that agent's `config.yaml`.
+Hermes' background tasks (titles, compression, memory, vision, approvals...) are best sent to a
+*different* slot from the agent's own, so they can't wipe a conversation in progress. With two slots,
+cross them over: agents on slot 0 send their background tasks to slot 1 and the other way round,
+`auxiliary.<task>.extra_body.id_slot: 1` in each task's entry of that agent's `config.yaml`. These
+tasks don't pass through the plugin, but it notices when one has used a slot and loads the right
+start before the next request there.
 
 ## Settings
 
@@ -209,8 +220,11 @@ llama_cache:
                          # (keep it well under --ctx-checkpoints, default 32; 0 always loads)
   park_min_tokens: 3000  # save a conversation before another agent takes its slot, if it has at
                          # least this many tokens beyond the start
-  park_files: 2          # reused files for those conversations (0 turns this off)
+  park_files: 2          # reused files for those conversations (0 turns this off); use the same
+                         # value in every agent, as the files are shared
 ```
+
+Settings are re-read every 30 seconds, so changes need no restart.
 
 ## Commands
 
@@ -234,21 +248,23 @@ Before every request an agent sends to a pinned slot:
 
 1. **Does it continue the slot's conversation?** Its messages are the previous request's messages
    plus new ones, and the slot's last task (from `/slots`) is that request's: nothing else has run
-   there since. Then nothing is done; llama-server carries on from its own cache.
-2. **Otherwise, the start is fingerprinted.** The start is the system prompt, the tools and the
+   there since. Then nothing is done; llama-server carries on from its own cache (`continue`).
+2. **Was this conversation saved when another agent took the slot?** Load it back (`unparked`); see
+   below. If the slot now holds a different agent's long conversation, that one is saved first.
+3. **Otherwise, the start is fingerprinted.** The start is the system prompt, the tools and the
    context message. It's rendered by the server's own chat template (`/apply-template`), twice with
    different stand-in first messages; the text both share, cut before the stand-in's header, is the
    start. `/tokenize` must confirm its tokens are exactly the first tokens of the full prompt, or
    nothing is cached. The fingerprint also covers the model file, the server build and the context
    size, so a snapshot is never loaded into a different model.
-3. **Can llama-server resume by itself?** The same agent's last request ran on this slot, nothing
+4. **Can llama-server resume by itself?** The same agent's last request ran on this slot, nothing
    else has run there since, its opening (start and date) was the same, and fewer than
    `checkpoint_calls` model calls have run since the slot last held just the start. Then
    llama-server still has its checkpoint at the end of the start: nothing is loaded (`resumed`).
    Afterwards the reply's cached-token count is checked: if llama-server didn't in fact reuse the
    start, the slot isn't trusted again until it has been loaded.
-4. **In the library:** `/slots/{id}?action=restore` loads it, and the request carries on from there.
-5. **Not in the library:** the request goes ahead and llama-server reads the whole prompt, start
+5. **In the library:** `/slots/{id}?action=restore` loads it, and the request carries on from there.
+6. **Not in the library:** the request goes ahead (`new`) and llama-server reads the whole prompt, start
    included. Right after it, if nothing else has run on the slot since (same job number, and the
    slot's last prompt is ours), the slot is saved with `/slots/{id}?action=save`. The start had to be
    read for that request anyway, so saving costs only the write, about a second.
@@ -276,9 +292,9 @@ through the plugin, so they can't trigger this; send them to another slot.
 
 After a conversation ends, `reload_last_start(platform)` loads that platform's last start back into
 its slot in the background, unless the slot is busy, or llama-server can resume by itself (step 3)
-and the load would be wasted. The slot is then marked as holding it, so the
-next conversation's first request goes straight through (`preloaded`); if anything ran on the slot
-in between, or the start has changed, it falls back to loading or counting as above. Other plugins
+and the load would be wasted. The slot is then marked as holding it, so the next conversation's
+first request goes straight through (`preloaded`); if anything ran on the slot in between, or the
+start has changed, it falls back to the steps above. Other plugins
 can call it:
 
 ```python
@@ -288,8 +304,8 @@ for module in list(sys.modules.values()):
         module.reload_last_start("my_platform")   # after a conversation on my_platform ends
 ```
 
-The library's index (which start is in which file, its freshness and use) is a JSON file on the
-Hermes machine, `~/.cache/hermes-llama-cache/index.json`, shared by every agent and the command and
+The library's index (which start is in which file, its freshness and use, and the slot records)
+is a JSON file on the Hermes machine, `~/.cache/hermes-llama-cache/index.json`, shared by every agent and the command and
 locked while it's changed. llama-server can't delete saved files, so a fixed set of names is reused.
 
 ## Troubleshooting
@@ -306,9 +322,9 @@ Log lines are in each agent's `logs/agent.log`, all starting `llama-cache:`.
 | `llama-server no longer had this start in slot N` | llama-server had dropped its checkpoint sooner than expected; the next conversation loads the start. If it's frequent, lower `checkpoint_calls` |
 | `couldn't load hermes-llama-cache-N.bin (...)`, then normal again | The file was missing or from an old server; the plugin forgot it and saves the start again after its next use. Normal after changing model or llama.cpp build |
 | `prompt start changed (system prompt) for ...` | The agent's start differs from last time, so it's read in full once and saved right after. Normal once after a restart, or a settings, skills or memory-note change. On every conversation means something puts per-conversation text in the system prompt: check that `privacy.redact_pii` is on and that no plugin adds per-session text |
-| Still slow on the first message after a quiet spell | `hermes llama-cache status`: if the agent isn't listed, its start hasn't been seen twice yet, or was pushed out by fresher ones; raise `max_snapshots` |
+| Still slow on the first message after a quiet spell | `hermes llama-cache status`: if the agent isn't listed, its start was pushed out by fresher ones (raise `max_snapshots`), or it changed since (a skill or instruction edit, a Hermes update that changed bundled skills): the next message saves it again |
 | Every request of a conversation says `loaded the saved start` | Something else is using the slot between turns (another agent or a background task). Give the busy agent its own slot, or move background tasks to the shared one |
-| The server's disk fills up | Lower `max_snapshots`. Old files keep their names and are overwritten; delete `hermes-llama-cache-*.bin` in the slot folder by hand after lowering it, then `hermes llama-cache clear` |
+| The server's disk fills up | Lower `max_snapshots` or `park_files`. Files past the new limit are no longer used but stay: delete them by hand in the slot folder (`hermes-llama-cache-N.bin`, `-park-N.bin`), then `hermes llama-cache clear` |
 | Out of memory on the server | The plugin uses no server memory beyond the slots you already have. If memory is tight, keep `--cache-ram 0` and a quantised KV cache, as in the example |
 
 ## Files
@@ -317,7 +333,7 @@ Log lines are in each agent's `logs/agent.log`, all starting `llama-cache:`.
 | --- | --- |
 | `__init__.py` | Registers the request middleware, the after-request and session-end hooks, and the command |
 | `prefix.py` | Moves the changing end of the system prompt into its own message (and the date into another), sorts the tools |
-| `cache.py` | The decision before each request: continue, load, count or save |
+| `cache.py` | The decision before each request (continue, resume, load, save after), the slot records, saving and loading conversations, reloading after a conversation |
 | `library.py` | The index: snapshots, freshness, which file to reuse, and what each slot holds |
 | `llama.py` | The llama-server calls: slots, save and restore, rendering and tokenizing the start |
 | `cli.py` | `hermes llama-cache status` and `clear` |

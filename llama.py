@@ -17,6 +17,8 @@ _SPECIAL = re.compile(r"<\|[^<>|\s]{1,40}\|>|<start_of_turn>|<end_of_turn>|\[INS
 
 
 class LlamaError(Exception):
+    """A failed llama-server call; *status* is the HTTP status, or 0 when the server wasn't reached."""
+
     def __init__(self, message: str, status: int = 0):
         super().__init__(message)
         self.status = status
@@ -29,6 +31,8 @@ def server_root(base_url: str) -> str:
 
 
 class Server:
+    """One llama-server, by its root URL. ``LLAMA_API_KEY`` is sent if set (for ``--api-key``)."""
+
     def __init__(self, root: str, api_key: str = ""):
         self.root = root
         self.api_key = api_key or os.getenv("LLAMA_API_KEY", "")
@@ -36,6 +40,7 @@ class Server:
         self._props_at = 0.0
 
     def _call(self, method: str, path: str, body: Any = None, timeout: float = 10.0) -> Any:
+        """One JSON request; any failure becomes a LlamaError."""
         data = None if body is None else json.dumps(body).encode()
         req = urllib.request.Request(self.root + path, data=data, method=method)
         req.add_header("Content-Type", "application/json")
@@ -56,6 +61,7 @@ class Server:
     # ── identity ─────────────────────────────────────────────────────────────
 
     def props(self) -> dict:
+        """``/props``: the model, build and settings. Re-read at most once a minute."""
         if self._props is None or time.monotonic() - self._props_at > 60:
             self._props = self._call("GET", "/props")
             self._props_at = time.monotonic()
@@ -70,28 +76,30 @@ class Server:
     # ── slots ────────────────────────────────────────────────────────────────
 
     def slot(self, slot_id: int) -> Optional[dict]:
+        """One slot from ``/slots``: ``id_task`` (its latest job number), ``is_processing``,
+        ``n_prompt_tokens``... llama-server doesn't report a slot's text, only these counts."""
         for s in self._call("GET", "/slots"):
             if s.get("id") == slot_id:
                 return s
         return None
 
     def save(self, slot_id: int, filename: str) -> dict:
+        """Write the slot's whole state (KV cache, recurrent state, checkpoints) to *filename* in the
+        server's ``--slot-save-path``. Returns ``n_saved`` (tokens) and ``n_written`` (bytes)."""
         return self._call("POST", f"/slots/{slot_id}?action=save", {"filename": filename}, timeout=120)
 
     def restore(self, slot_id: int, filename: str) -> dict:
+        """Load a saved state into the slot, replacing what's there. Returns ``n_restored`` (tokens)."""
         return self._call("POST", f"/slots/{slot_id}?action=restore", {"filename": filename}, timeout=120)
-
-    def prefill(self, slot_id: int, prompt: str) -> dict:
-        """Process *prompt* into the slot and generate nothing."""
-        return self._call("POST", "/completion", {"prompt": prompt, "n_predict": 0, "id_slot": slot_id,
-                                                  "cache_prompt": True}, timeout=900)
 
     # ── prompts ──────────────────────────────────────────────────────────────
 
     def render(self, body: dict) -> str:
+        """``/apply-template``: the prompt text the server's chat template makes of *body*."""
         return self._call("POST", "/apply-template", body, timeout=30)["prompt"]
 
     def tokenize(self, text: str) -> list[int]:
+        """``/tokenize`` as the server would for a prompt (special tokens recognised)."""
         return self._call("POST", "/tokenize", {"content": text, "add_special": True,
                                                 "parse_special": True}, timeout=60)["tokens"]
 
@@ -115,6 +123,7 @@ def render_start(server: Server, prefix: list, tools: Optional[list], options: d
     both share, cut before the stand-in's header, is the start. Checked by tokenizing: the cut's tokens
     must be the first tokens of the full render, or the start is refused (LlamaError)."""
     def body(text: str) -> dict:
+        """A render request: the start, then a stand-in first message."""
         b = {"messages": [*prefix, {"role": "user", "content": text}], **options}
         if tools:
             b["tools"] = tools

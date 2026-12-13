@@ -1,18 +1,27 @@
-"""Before each request: continue the slot, load the saved start, or save a new one.
+"""Before each request: decide whether the slot is ready, needs loading, or should be saved after.
 
 Runs as ``llm_request`` middleware for every main-agent request of the profiles it's enabled in,
 after the prompt start has been made byte-stable (prefix.py). Only requests pinned to a slot
-(``id_slot`` in the provider's ``extra_body``) on a llama-server are touched.
+(``id_slot`` in the provider's ``extra_body``) on a llama-server are touched. One ``Cache`` serves the
+whole process (every profile's copy of the plugin shares it), so it sees every agent's requests.
 
-- The request continues the conversation the slot last ran for this agent (same messages, more on
-  the end, and nothing else has used the slot since): nothing to do, llama-server resumes itself.
-- Otherwise (a new conversation, or another agent or background job used the slot), the request's
-  start (system prompt, tools, and the context block prefix.py moved out of it) is fingerprinted.
-  If the library has it, its snapshot is loaded into the slot first: the request then processes only
-  its conversation, not the whole start again.
-- A start the library doesn't have is counted; on its ``save_after_seen``-th sighting it's processed
-  alone and saved, then the request continues from it (no extra processing: the start had to be
-  processed for this request anyway).
+For each slot it keeps a record of what it last put there (see ``_ran``): the conversation's message
+fingerprints, its start, its agent and session, its length, model calls since the last load, and
+llama-server's job number at the time. A moved job number means something else used the slot. The
+record is also written to the library's index, so it survives a restart.
+
+The order of checks before a request (``prepare``):
+
+1. ``continue``: the request extends the slot's conversation and nothing else ran there. Nothing to
+   do; llama-server carries on from its own cache.
+2. ``unparked``: this conversation was saved when another agent took its slot; load it back. Before
+   that, the conversation now in the slot is saved too if it's long (``_park``).
+3. ``preloaded``: the slot was loaded with this start after the last conversation ended.
+4. ``resumed``: same agent, same opening, nothing else on the slot, few calls since a load:
+   llama-server still has its checkpoint at the end of the opening. Nothing loaded.
+5. ``restored``: the library has this start; load it.
+6. ``new``: the library doesn't have it. The request reads it anyway, and ``after_request`` saves the
+   slot straight after (``_save_after``). (``seen`` instead when ``save_after_seen`` > 1 asks to wait.)
 
 Every failure leaves the request untouched: the cache can only make things faster.
 """
@@ -38,6 +47,7 @@ _STARTS_KEPT = 32
 
 
 def _h(value: Any) -> str:
+    """A short, stable fingerprint of any JSON-able value (a message, a list of them)."""
     raw = json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
@@ -76,6 +86,7 @@ def opening_messages(messages: list) -> list:
 
 
 def slot_of(request: dict) -> Optional[int]:
+    """The slot the request is pinned to (``id_slot``, in ``extra_body`` or at the top), or None."""
     for src in (request.get("extra_body") or {}, request):
         value = src.get("id_slot") if isinstance(src, dict) else None
         if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
@@ -84,6 +95,7 @@ def slot_of(request: dict) -> Optional[int]:
 
 
 def template_options(request: dict) -> dict:
+    """Request options that change how the chat template renders, so they're part of the start."""
     out = {}
     for src in (request, request.get("extra_body") or {}):
         for key in _TEMPLATE_OPTIONS:
@@ -93,16 +105,18 @@ def template_options(request: dict) -> dict:
 
 
 class Cache:
+    """The decisions, and what they're based on. One per process (``CACHE``)."""
+
     def __init__(self, library: Optional[Library] = None):
         self.library = library or Library()
         self._servers: dict[str, Server] = {}
         self._off: dict[str, str] = {}                 # server root -> why the cache is off for it
-        self._slots: dict[tuple, dict] = {}            # (root, slot) -> {"sig": [...], "task": id}
-        self._pending: dict[str, tuple] = {}           # session id -> (root, slot, sig)
+        self._slots: dict[tuple, dict] = {}            # (root, slot) -> the slot record (see _ran)
+        self._pending: dict[str, dict] = {}            # session id -> its request in flight (see _ran)
         self._starts: "OrderedDict[str, tuple]" = OrderedDict()  # request start hash -> (key, text, tokens)
-        self._locks: dict[tuple, threading.Lock] = {}
-        self._guard = threading.Lock()
-        self._settings: dict[str, tuple] = {}
+        self._locks: dict[tuple, threading.Lock] = {}  # (root, slot) -> one decision at a time per slot
+        self._guard = threading.Lock()                 # for the two dicts above
+        self._settings: dict[str, tuple] = {}          # profile -> (Settings, when read)
         self._last_start: dict[str, tuple] = {}        # platform -> (root, slot, key) of its last start
         self._session_platform: dict[str, str] = {}    # session id -> platform
         self._parked: list[dict] = []                  # conversations saved when another agent took their slot
@@ -111,6 +125,8 @@ class Cache:
 
     def on_request(self, request: Optional[dict] = None, platform: str = "", base_url: str = "",
                    session_id: str = "", **_: Any) -> Optional[dict]:
+        """``llm_request`` middleware: make the start byte-stable, then get the slot ready for it.
+        Returns prefix.py's rewritten request (or None to leave it as it was)."""
         result = stabilize_prefix(request, platform=platform)
         req = result["request"] if result else request
         if isinstance(req, dict):
@@ -121,7 +137,9 @@ class Cache:
         return result
 
     def after_request(self, session_id: str = "", usage: Optional[dict] = None, **_: Any) -> None:
-        """Note the slot's job number after our request, and check a trusted checkpoint really held."""
+        """``post_api_request`` hook, after each of our requests: note the slot's job number and the
+        conversation's length, save a new start (``_save_after``), write the record to the index, and
+        check that a checkpoint we trusted ("resumed") really was there."""
         pending = self._pending.pop(session_id or "", None)
         if not pending:
             return
@@ -152,8 +170,8 @@ class Cache:
     # ── the decision ─────────────────────────────────────────────────────────
 
     def prepare(self, request: dict, base_url: str = "", session_id: str = "", platform: str = "") -> str:
-        """What was done before *request*: "", "continue", "preloaded", "resumed", "restored", "saved"
-        or "seen"."""
+        """Get the slot ready for *request* and say what was done: "continue", "unparked", "preloaded",
+        "resumed", "restored", "new", "seen", or "" (left alone). See the module docstring for the order."""
         settings = self.settings()
         slot = slot_of(request)
         messages = request.get("messages")
@@ -223,7 +241,14 @@ class Cache:
     def _ran(self, root: str, slot: int, session_id: str, sig: list, anchor: str, calls: int, done: str,
              keep: Optional[dict] = None, trusted: int = 0, owner: str = "", start_tokens: int = 0,
              key: str = "", save: Optional[tuple] = None) -> str:
-        """Record that our request is about to run on the slot."""
+        """Record that our request is about to run on the slot, and return *done*.
+
+        The slot record: ``sig`` (fingerprint of each message), ``anchor`` (the opening's), ``key``
+        (the start's), ``owner`` (profile/platform), ``session``, ``calls`` since the last load,
+        ``start_tokens``, ``tokens`` (the conversation's length, from the reply), ``task`` (llama-
+        server's job number after the request, filled in by after_request), and ``start`` (set only
+        when the slot was reloaded with a start and nothing has run since). *keep* updates the record
+        of the conversation that continues; otherwise a fresh one replaces it."""
         rec = keep if keep is not None else {}
         rec.update({"sig": sig, "anchor": anchor, "calls": calls + 1, "start": None,
                     "session": session_id or ""})
@@ -245,6 +270,7 @@ class Cache:
     # ── parking a conversation when another agent takes its slot ─────────────
 
     def _find_parked(self, root: str, slot: int, session_id: str, sig: list) -> Optional[dict]:
+        """The saved conversation this request continues, if there is one (expired ones are dropped)."""
         now = time.time()
         self._parked = [p for p in self._parked if now - p["at"] < PARK_KEEP_S]
         for p in self._parked:
@@ -286,6 +312,7 @@ class Cache:
                     "in %.2f s", slot, rec.get("owner"), out.get("n_saved"), file, time.monotonic() - t)
 
     def _unpark(self, server: Server, root: str, slot: int, parked: dict) -> str:
+        """Load a saved conversation back into its slot ("unparked"), or "" if that fails. Used once."""
         self._parked.remove(parked)
         t = time.monotonic()
         try:
@@ -300,6 +327,8 @@ class Cache:
         return "unparked"
 
     def _restore(self, server: Server, root: str, slot: int, key: str, entry: dict, settings: Settings) -> str:
+        """Load a saved start into the slot ("restored"). A file that's missing or the wrong size is
+        dropped from the library, and the request reads the start as usual."""
         t = time.monotonic()
         try:
             out = server.restore(slot, entry["file"])
@@ -368,11 +397,15 @@ class Cache:
         return thread
 
     def on_session_end(self, session_id: str = "", **_: Any) -> None:
+        """``on_session_end`` hook: Hermes says a session is over; reload its start (rarely sent by
+        the gateway, so plugins that know better call reload_last_start themselves)."""
         platform = self._session_platform.pop(session_id or "", "")
         if platform:
             self.reload_last_start(platform)
 
     def _reload(self, target: tuple, delay_s: float) -> str:
+        """The background half of reload_last_start: "reloaded", "not needed" (llama-server can
+        resume by itself), or "" (busy, not saved, or it failed)."""
         root, slot, key = target
         if delay_s > 0:
             time.sleep(delay_s)  # let the conversation's last request settle
@@ -414,6 +447,8 @@ class Cache:
     # ── helpers ──────────────────────────────────────────────────────────────
 
     def _start(self, server: Server, start: list, request: dict) -> tuple[str, str, int]:
+        """``(key, text, tokens)`` for the request's start: rendered by the server's template and
+        fingerprinted with the server's identity. Remembered, so it's rendered once per start."""
         options = template_options(request)
         tools = request.get("tools")
         identity = server.identity()
@@ -430,14 +465,17 @@ class Cache:
         return hit
 
     def _server(self, root: str) -> Server:
+        """One client per llama-server."""
         with self._guard:
             return self._servers.setdefault(root, Server(root))
 
     def _lock(self, root: str, slot: int) -> threading.Lock:
+        """The slot's lock: decisions, saves and loads on one slot happen one at a time."""
         with self._guard:
             return self._locks.setdefault((root, slot), threading.Lock())
 
     def _turn_off(self, root: str, why: str) -> str:
+        """Stop using a server that can't do this (no slots endpoint, no --slot-save-path); logged once."""
         if root not in self._off:
             logger.warning("llama-cache: off for %s: %s", root, why)
         self._off[root] = why

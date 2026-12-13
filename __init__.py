@@ -1,9 +1,12 @@
 """llama-cache: keep llama-server from reprocessing the same prompt start over and over.
 
-Two parts, both per profile:
-- prefix.py makes the start of every prompt (system prompt and tools) byte-identical across sessions;
-- cache.py keeps a library of those starts saved on the server and loads the right one back into
-  the slot whenever a conversation starts there, instead of processing it again.
+- prefix.py makes the start of every prompt (system prompt, tools, context block) byte-identical
+  across sessions;
+- cache.py decides before each request whether the slot already holds it, loads it from the library
+  if not, saves new starts after their first request, and saves a long conversation before another
+  agent takes its slot;
+- library.py is the index of saved starts and slot records; llama.py talks to llama-server;
+  cli.py is ``hermes llama-cache status|clear``.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 
 def register(ctx) -> None:
+    """Hermes plugin entry point: the request middleware, two hooks, and the command."""
     from .cache import CACHE
 
     ctx.register_middleware("llm_request", CACHE.on_request)

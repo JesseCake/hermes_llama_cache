@@ -64,11 +64,14 @@ def split_volatile(system: str) -> tuple[str, str]:
 
 
 def _hash(value: Any) -> str:
+    """A short fingerprint, for noticing changes in the stable part."""
     raw = value if isinstance(value, str) else json.dumps(value, sort_keys=True, ensure_ascii=False)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:10]
 
 
 def _note_changes(system: str, tools: Any, scope: tuple = ()) -> None:
+    """Log when an agent's system prompt or tool list differs from its last request's: that's a
+    full reread, and the log line says which part caused it."""
     now = {"system prompt": _hash(system), "tool list": _hash(tools)}
     changed = [k for k, v in now.items() if _last.get((*scope, k)) not in (None, v)]
     if changed:
@@ -102,6 +105,8 @@ def context_message(context: str) -> dict:
 
 
 def stabilize_prefix(request: Optional[dict] = None, platform: str = "", **_: Any) -> Optional[dict]:
+    """The request with the system prompt's changing tail moved into a context message (and the date
+    into one of its own), and the tools sorted. None when the request isn't a chat with a system prompt."""
     if not isinstance(request, dict):
         return None
     messages = request.get("messages")
@@ -133,6 +138,7 @@ def stabilize_prefix(request: Optional[dict] = None, platform: str = "", **_: An
 
 
 def _profile() -> str:
+    """The current Hermes profile's name ("default" for ~/.hermes), for labels and settings."""
     try:
         from hermes_constants import get_hermes_home
         home = get_hermes_home()

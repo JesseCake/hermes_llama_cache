@@ -24,10 +24,6 @@ class FakeServer:
         self.calls.append("restore")
         return {"n_restored": self.files[filename]}
 
-    def prefill(self, slot_id, prompt):
-        self.calls.append("prefill")
-        return {}
-
     def save(self, slot_id, filename):
         self.calls.append("save")
         self.files[filename] = 42

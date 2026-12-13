@@ -9,6 +9,7 @@ from .library import Library, Settings, decayed
 
 
 def register_cli(parser: argparse.ArgumentParser) -> None:
+    """Hermes asks for the command's arguments: ``status`` (the default) and ``clear``."""
     subs = parser.add_subparsers(dest="llama_cache_command", required=False)
     subs.add_parser("status", help="List the saved prompt starts, freshest first")
     subs.add_parser("clear", help="Forget every saved start (the server's files are reused later)")
@@ -16,6 +17,7 @@ def register_cli(parser: argparse.ArgumentParser) -> None:
 
 
 def _settings() -> Settings:
+    """The current profile's settings, for the status heading."""
     try:
         from hermes_cli.config import read_raw_config_readonly
         return Settings.from_config(read_raw_config_readonly().get("llama_cache"))
@@ -24,6 +26,7 @@ def _settings() -> Settings:
 
 
 def _ago(t: float) -> str:
+    """"3m ago", "2h ago"..."""
     s = max(0, int(time.time() - t))
     for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
         if s >= n:
@@ -32,6 +35,7 @@ def _ago(t: float) -> str:
 
 
 def status(library: Library, settings: Settings) -> int:
+    """Print each server's saved starts, freshest first."""
     data = library.snapshot()
     now = time.time()
     print(f"llama-cache: up to {settings.max_snapshots} saved starts per server, freshness halves every "
@@ -53,6 +57,7 @@ def status(library: Library, settings: Settings) -> int:
 
 
 def dispatch(args: argparse.Namespace) -> int:
+    """Run ``hermes llama-cache <status|clear>``."""
     library = Library()
     cmd = getattr(args, "llama_cache_command", None)
     if cmd == "clear":

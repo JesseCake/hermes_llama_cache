@@ -1,0 +1,8 @@
+name: llama-cache
+version: 0.1.0
+description: "Faster llama-server prompts: a byte-stable prompt start, and a library of saved starts loaded back instead of reprocessed"
+author: JesseCake
+provides_hooks:
+  - post_api_request
+provides_middleware:
+  - llm_request

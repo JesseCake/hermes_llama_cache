@@ -122,3 +122,44 @@ def test_start_messages():
 ])
 def test_cut_before_header(common, cut):
     assert llama.cut_before_header(common) == cut
+
+
+def test_reload_after_a_conversation_then_the_next_one_needs_nothing(setup):
+    c, fake = setup
+    r = lambda text: req(("user", text))
+    c.prepare(r("a"), base_url="http://llama:8080/v1", session_id="s1", platform="voice"); fake.task += 1
+    c.prepare(r("b"), base_url="http://llama:8080/v1", session_id="s2", platform="voice"); fake.task += 1  # saved
+    c.after_request(session_id="s2")
+    fake.calls.clear()
+    assert c._reload(c._last_start["voice"], 0) == "reloaded"
+    assert [k for k, _ in fake.calls] == ["restore"]
+    c.after_request(session_id="s2")                 # a late hook must not undo the reload
+    assert c.prepare(r("next"), base_url="http://llama:8080/v1", session_id="s3", platform="voice") == "preloaded"
+    assert [k for k, _ in fake.calls] == ["restore"]  # nothing loaded again
+
+
+def test_reloaded_slot_used_by_something_else_loads_again(setup):
+    c, fake = setup
+    r = lambda text: req(("user", text))
+    c.prepare(r("a"), base_url="http://llama:8080/v1", session_id="s1", platform="voice"); fake.task += 1
+    c.prepare(r("b"), base_url="http://llama:8080/v1", session_id="s2", platform="voice"); fake.task += 1
+    c._reload(c._last_start["voice"], 0)
+    fake.task += 1                                    # another job ran on the slot
+    assert c.prepare(r("next"), base_url="http://llama:8080/v1", session_id="s3", platform="voice") == "restored"
+
+
+def test_reload_never_mistakes_a_changed_start_for_a_continuation(setup, monkeypatch):
+    c, fake = setup
+    r = lambda text: req(("user", text))
+    c.prepare(r("a"), base_url="http://llama:8080/v1", session_id="s1", platform="voice"); fake.task += 1
+    c.prepare(r("b"), base_url="http://llama:8080/v1", session_id="s2", platform="voice"); fake.task += 1
+    c._reload(c._last_start["voice"], 0)
+    changed = req(("user", "next"))
+    changed["messages"][1]["content"] = "<session_context>\nA new day\n</session_context>"
+    monkeypatch.setattr(cache_mod, "render_start", lambda server, start, tools, options: ("NEW START", 50))
+    assert c.prepare(changed, base_url="http://llama:8080/v1", session_id="s3", platform="voice") == "seen"
+
+
+def test_nothing_to_reload_for_an_unknown_platform(setup):
+    c, fake = setup
+    assert c.reload_last_start("nowhere") is None

@@ -4,5 +4,6 @@ description: "Faster llama-server prompts: a byte-stable prompt start, and a lib
 author: JesseCake
 provides_hooks:
   - post_api_request
+  - on_session_end
 provides_middleware:
   - llm_request

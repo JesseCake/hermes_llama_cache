@@ -87,6 +87,8 @@ class Cache:
         self._locks: dict[tuple, threading.Lock] = {}
         self._guard = threading.Lock()
         self._settings: dict[str, tuple] = {}
+        self._last_start: dict[str, tuple] = {}        # platform -> (root, slot, key) of its last start
+        self._session_platform: dict[str, str] = {}    # session id -> platform
 
     # ── hooks ────────────────────────────────────────────────────────────────
 
@@ -111,7 +113,7 @@ class Cache:
             info = self._server(root).slot(slot)
         except LlamaError:
             return
-        if info is not None:
+        if info is not None and not (self._slots.get((root, slot)) or {}).get("start"):
             self._slots[(root, slot)] = {"sig": sig, "task": info.get("id_task")}
 
     # ── the decision ─────────────────────────────────────────────────────────
@@ -135,12 +137,20 @@ class Cache:
                 return ""
             self._pending[session_id or ""] = (root, slot, sig)
             last = self._slots.get((root, slot))
-            if last and last["task"] == info.get("id_task") and sig[:len(last["sig"])] == last["sig"]:
+            if (last and not last.get("start") and last["task"] == info.get("id_task")
+                    and sig[:len(last["sig"])] == last["sig"]):
                 return "continue"
             start = start_messages(messages)
             if not start:
                 return ""
             key, text, tokens = self._start(server, start, request)
+            if platform:
+                self._last_start[platform] = (root, slot, key)
+                self._session_platform[session_id or ""] = platform
+            if last and last.get("start") == key and last["task"] == info.get("id_task"):
+                self._slots.pop((root, slot), None)
+                return "preloaded"
+            self._slots.pop((root, slot), None)
             entry = self.library.lookup(root, key)
             label = "/".join(x for x in (_profile(), platform) if x) or "agent"
             if entry:
@@ -186,6 +196,61 @@ class Cache:
                     tokens, (out.get("n_written") or 0) / 1e6, file, time.monotonic() - t,
                     f", replacing {evicted.get('label')}" if evicted else "")
         return "saved"
+
+    # ── reloading after a conversation ───────────────────────────────────────
+
+    def reload_last_start(self, platform: str, delay_s: float = 1.5, wait: bool = False) -> Optional[threading.Thread]:
+        """Load the saved start this platform's agent used last back into its slot, in the background.
+
+        Called when a conversation ends (the speakers call it on hang-up). The next conversation then
+        continues straight from the slot: no load, nothing reprocessed. Skipped when the slot is busy or
+        the start isn't saved; if anything uses the slot before the next conversation, that one simply
+        loads the start itself."""
+        target = self._last_start.get(platform or "")
+        if not target:
+            return None
+        thread = threading.Thread(target=self._reload, args=(target, delay_s), daemon=True,
+                                  name=f"llama-cache-reload-{platform}")
+        thread.start()
+        if wait:
+            thread.join()
+        return thread
+
+    def on_session_end(self, session_id: str = "", **_: Any) -> None:
+        platform = self._session_platform.pop(session_id or "", "")
+        if platform:
+            self.reload_last_start(platform)
+
+    def _reload(self, target: tuple, delay_s: float) -> str:
+        root, slot, key = target
+        if delay_s > 0:
+            time.sleep(delay_s)  # let the conversation's last request settle
+        if root in self._off:
+            return ""
+        entry = self.library.lookup(root, key)
+        if not entry:
+            return ""
+        with self._lock(root, slot):
+            server = self._server(root)
+            try:
+                info = server.slot(slot)
+                if info is None or info.get("is_processing"):
+                    return ""
+                t = time.monotonic()
+                out = server.restore(slot, entry["file"])
+                if out.get("n_restored") != entry.get("tokens"):
+                    self.library.forget(root, key)
+                    return ""
+                info = server.slot(slot)
+            except LlamaError as exc:
+                logger.warning("llama-cache: couldn't reload %s (%s)", entry["file"], exc)
+                return ""
+            self._slots[(root, slot)] = {"sig": [], "task": (info or {}).get("id_task"), "start": key}
+            self.library.used(root, key, self.settings())
+            logger.info("llama-cache: reloaded the start of %s (%d tokens) into slot %d in %.2f s, ready "
+                        "for the next conversation", entry.get("label"), entry["tokens"], slot,
+                        time.monotonic() - t)
+            return "reloaded"
 
     # ── helpers ──────────────────────────────────────────────────────────────
 
@@ -235,3 +300,9 @@ class Cache:
 
 
 CACHE = Cache()
+
+
+def reload_last_start(platform: str) -> bool:
+    """For other plugins: when a conversation on *platform* has ended, load its agent's start back
+    into the slot, ready for the next one. True if a reload was started."""
+    return CACHE.reload_last_start(platform) is not None

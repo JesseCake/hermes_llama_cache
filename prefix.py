@@ -11,6 +11,10 @@ message just before the conversation's first one. The system message and tools t
 byte-identical across sessions, and so does the block until the date or the skills change. Tools are
 also sorted by name so their order can't vary. The model sees the same text.
 
+The date line ("Conversation started: ...") is the one part of that tail that changes by itself, at
+midnight. It goes into a small message of its own after the context block, outside the start that
+llama-cache saves, so a new day costs about 25 tokens instead of the whole start.
+
 The block has to be a message of its own: glued to the front of the first user message, it was
 reprocessed with it every session (measured: about 500 tokens, a second before the first word).
 
@@ -21,6 +25,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import logging
 from typing import Any, Optional
 
@@ -72,6 +77,25 @@ def _note_changes(system: str, tools: Any, scope: tuple = ()) -> None:
     _last.update({(*scope, k): v for k, v in now.items()})
 
 
+DATE_OPEN = "<session_date>"
+DATE_CLOSE = "</session_date>"
+# Hermes' date lines (agent/system_prompt.py _timestamp_line): the session's start date, and on
+# long-lived sessions the date of the last rebuild. The only part of the tail that changes by itself.
+_DATE_LINE = re.compile(r"^(?:Conversation started:|Today's date \(as of)[^\n]*$", re.MULTILINE)
+
+
+def split_date(volatile: str) -> tuple[str, str]:
+    """``(context without the date lines, the date lines)``."""
+    dates = "\n".join(m.group(0) for m in _DATE_LINE.finditer(volatile))
+    rest = re.sub(r"\n{3,}", "\n\n", _DATE_LINE.sub("", volatile)).strip()
+    return rest, dates
+
+
+def date_message(dates: str) -> dict:
+    """The date as its own small message after the saved start, so a new day doesn't change the start."""
+    return {"role": "user", "content": f"{DATE_OPEN}\n{dates}\n{DATE_CLOSE}"}
+
+
 def context_message(context: str) -> dict:
     """The volatile tail as its own message, placed before the conversation's first user message."""
     return {"role": "user", "content": f"{CONTEXT_OPEN}\n{context}\n{CONTEXT_CLOSE}"}
@@ -95,8 +119,12 @@ def stabilize_prefix(request: Optional[dict] = None, platform: str = "", **_: An
     if volatile:
         u = next((i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("role") == "user"), None)
         if u is not None:
+            context, dates = split_date(volatile)
             msgs[0] = {**first, "content": stable}
-            msgs.insert(u, context_message(volatile))
+            if dates:
+                msgs.insert(u, date_message(dates))
+            if context:
+                msgs.insert(u, context_message(context))
             new["messages"] = msgs
         else:
             stable = first["content"]

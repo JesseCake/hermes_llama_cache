@@ -51,8 +51,10 @@ assistant that answers in under a second and one that goes quiet for half a minu
 ### What this plugin does about it
 
 1. **A byte-stable start.** The changing end of Hermes' system prompt moves into a context message of
-   its own, before the conversation's first message, and the tools are sorted by name. The model sees
-   the same text, and the start is now identical every time.
+   its own, before the conversation's first message, and the tools are sorted by name. The date line
+   ("Conversation started: ...") gets a small message of its own after that, so a new day doesn't
+   change the start; it costs about 25 tokens instead. The model sees the same text, and the start is
+   now identical every time.
 2. **A library of saved starts.** Each agent's start is saved on the server once (llama-server can
    write a slot's whole state, KV cache and recurrent state, to a file). When a conversation starts
    in a slot that holds something else, its start is loaded back from the file in 0.2-0.5 s instead
@@ -256,7 +258,7 @@ Log lines are in each agent's `logs/agent.log`, all starting `llama-cache:`.
 | `off for http://...: no llama-server slots endpoint` | The provider isn't llama-server, or it was started with `--no-slots` |
 | `reloaded the start of ... ready for the next conversation` | A conversation ended and its start went back into the slot: the next one starts instantly. Nothing to fix |
 | `couldn't load hermes-llama-cache-N.bin (...)`, then normal again | The file was missing or from an old server; the plugin forgot it and saves the start again on its next sightings. Normal after changing model or llama.cpp build |
-| `prompt start changed (system prompt) for ...` | The agent's start differs from last time, so it's read in full (and saved again on its second sighting). Normal once after a restart, a settings or skills change, or at midnight (the date). On every conversation means something puts per-conversation text in the system prompt: check that `privacy.redact_pii` is on and that no plugin adds per-session text |
+| `prompt start changed (system prompt) for ...` | The agent's start differs from last time, so it's read in full (and saved again on its second sighting). Normal once after a restart, or a settings, skills or memory-note change. On every conversation means something puts per-conversation text in the system prompt: check that `privacy.redact_pii` is on and that no plugin adds per-session text |
 | Still slow on the first message after a quiet spell | `hermes llama-cache status`: if the agent isn't listed, its start hasn't been seen twice yet, or was pushed out by fresher ones; raise `max_snapshots` |
 | Every request of a conversation says `loaded the saved start` | Something else is using the slot between turns (another agent or a background task). Give the busy agent its own slot, or move background tasks to the shared one |
 | The server's disk fills up | Lower `max_snapshots`. Old files keep their names and are overwritten; delete `hermes-llama-cache-*.bin` in the slot folder by hand after lowering it, then `hermes llama-cache clear` |
@@ -267,7 +269,7 @@ Log lines are in each agent's `logs/agent.log`, all starting `llama-cache:`.
 | File | What |
 | --- | --- |
 | `__init__.py` | Registers the request middleware, the after-request and session-end hooks, and the command |
-| `prefix.py` | Moves the changing end of the system prompt into its own message, sorts the tools |
+| `prefix.py` | Moves the changing end of the system prompt into its own message (and the date into another), sorts the tools |
 | `cache.py` | The decision before each request: continue, load, count or save |
 | `library.py` | The index: snapshots, sightings, freshness, which file to reuse |
 | `llama.py` | The llama-server calls: slots, save and restore, rendering and tokenizing the start |

@@ -255,8 +255,12 @@ Before every request an agent sends to a pinned slot:
    context message. It's rendered by the server's own chat template (`/apply-template`), twice with
    different stand-in first messages; the text both share, cut before the stand-in's header, is the
    start. `/tokenize` must confirm its tokens are exactly the first tokens of the full prompt, or
-   nothing is cached. The fingerprint also covers the model file, the server build and the context
-   size, so a snapshot is never loaded into a different model.
+   nothing is cached. The fingerprint also covers the server's setup: the model file, the build,
+   the context per slot, the number of slots and speculative decoding (an MTP draft context changes
+   what a slot holds). A snapshot is never loaded into a different setup. When the setup changes,
+   for example llama-server restarted with a smaller `-c` or with MTP on, the plugin notices before
+   any load and forgets every saved start, parked conversation and slot record from the old one at
+   once; each start is read in full once more and saved again. The files are reused.
 4. **Can llama-server resume by itself?** The same agent's last request ran on this slot, nothing
    else has run there since, its opening (start and date) was the same, and fewer than
    `checkpoint_calls` model calls have run since the slot last held just the start. Then
@@ -323,6 +327,8 @@ Log lines are in each agent's `logs/agent.log`, all starting `llama-cache:`.
 | `slot N is busy again` / `slot N moved on` / `last prompt was ... tokens`, then `saving X's start at its next request` | The save after a new start didn't find a quiet moment; it's made before the same conversation's next request instead. If the conversation ends first, the start is saved after its next use |
 | `llama-server no longer had this start in slot N` | llama-server had dropped its checkpoint sooner than expected; the next conversation loads the start. If it's frequent, lower `checkpoint_calls` |
 | `couldn't load hermes-llama-cache-N.bin (...)`, then normal again | The file was missing or from an old server; the plugin forgot it and saves the start again after its next use. Normal after changing model or llama.cpp build |
+| `llama-server at ... now runs a different setup (...)` | llama-server was restarted with other settings (context, slots, speculative decoding), a new model or a new build. Everything saved before was forgotten, since it can't be loaded; each agent's next conversation reads its start once and saves it again |
+| `couldn't load hermes-llama-cache-N.bin (...); dropping it from the library` | llama-server refused one file (changed or damaged). It's forgotten and the start is read in full instead |
 | `prompt start changed (system prompt) for ...` | The agent's start differs from last time, so it's read in full once and saved right after. Normal once after a restart, or a settings, skills or memory-note change. On every conversation means something puts per-conversation text in the system prompt: check that `privacy.redact_pii` is on and that no plugin adds per-session text |
 | Still slow on the first message after a quiet spell | `hermes llama-cache status`: if the agent isn't listed, its start was pushed out by fresher ones (raise `max_snapshots`), or it changed since (a skill or instruction edit, a Hermes update that changed bundled skills): the next message saves it again |
 | Every request of a conversation says `loaded the saved start` | Something else is using the slot between turns (another agent or a background task). Give the busy agent its own slot, or move background tasks to the shared one |

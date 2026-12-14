@@ -38,6 +38,8 @@ class Server:
         self.api_key = api_key or os.getenv("LLAMA_API_KEY", "")
         self._props: Optional[dict] = None
         self._props_at = 0.0
+        self._drafting = False
+        self._drafting_at = -1.0
 
     def _call(self, method: str, path: str, body: Any = None, timeout: float = 10.0) -> Any:
         """One JSON request; any failure becomes a LlamaError."""
@@ -68,10 +70,20 @@ class Server:
         return self._props
 
     def identity(self) -> str:
-        """What a saved state depends on: the model file, the server build and the context size."""
+        """What a saved state depends on: the model file, the server build, the context per slot, the
+        number of slots and speculative decoding (an MTP draft context changes what a slot holds).
+        A file saved under one identity can't be loaded under another."""
         p = self.props()
-        n_ctx = (p.get("default_generation_settings") or {}).get("n_ctx")
-        return f"{p.get('model_path')}|{p.get('build_info')}|{n_ctx}"
+        gen = p.get("default_generation_settings") or {}
+        if self._drafting_at != self._props_at:          # re-read along with /props, once a minute
+            try:
+                self._drafting = any(s.get("speculative") for s in self._call("GET", "/slots"))
+            except LlamaError:
+                self._drafting = False
+            self._drafting_at = self._props_at
+        spec = (gen.get("params") or {}).get("speculative.types")
+        return (f"{p.get('model_path')}|{p.get('build_info')}|{gen.get('n_ctx')}|{p.get('total_slots')}"
+                f"|{spec}|{'drafting' if self._drafting else 'no drafting'}")
 
     # ── slots ────────────────────────────────────────────────────────────────
 

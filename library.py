@@ -97,6 +97,19 @@ class Library:
         srv.setdefault("seen", {})
         return srv
 
+    def check_identity(self, root: str, identity: str) -> bool:
+        """Note the server's identity (llama.Server.identity). If it differs from the one recorded, every
+        saved start and slot record for the server is from another setup and can't be loaded: forget
+        them all and return True. The files stay and are reused."""
+        with self._locked() as data:
+            srv = self._server(data, root)
+            before = srv.get("identity")
+            srv["identity"] = identity
+            if before is None or before == identity:
+                return False
+            srv["entries"], srv["seen"], srv["slots"] = {}, {}, {}
+            return True
+
     def lookup(self, root: str, key: str) -> Optional[dict]:
         """The saved start *key* on server *root*: file, tokens, size, label, freshness; or None."""
         with self._locked() as data:

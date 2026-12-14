@@ -13,9 +13,10 @@ URL = "http://llama:8080/v1"
 class FakeServer:
     def __init__(self):
         self.task, self.calls, self.files = 0, [], {}
+        self.setup = "model|build|65536|2|none|drafting"
 
     def identity(self):
-        return "model|build|ctx"
+        return self.setup
 
     def slot(self, slot_id):
         return {"id": slot_id, "id_task": self.task, "is_processing": False}
@@ -348,3 +349,23 @@ def test_a_resumed_start_the_library_lacks_is_saved(setup):
     c.library.clear()                                  # e.g. its first save was skipped
     assert run(c, fake, req(("user", "c")), "s3") == "resumed"
     assert fake.calls == ["save"]
+
+
+
+def test_a_changed_server_setup_clears_everything_saved_under_the_old_one(setup, caplog):
+    c, fake = setup
+    saved(c, fake)
+    fake.task += 1                                     # something else used the slot
+    fake.setup = "model|build|98304|2|none|no drafting"  # llama-server restarted with other settings
+    with caplog.at_level("WARNING"):
+        assert run(c, fake, req(("user", "b")), "s2") == "new"   # no load of an unusable file
+    assert fake.calls == ["save"]
+    assert "now runs a different setup" in caplog.text
+    assert len(c.library.snapshot()["servers"]["http://llama:8080"]["entries"]) == 1
+
+
+def test_the_same_setup_keeps_what_is_saved(setup):
+    c, fake = setup
+    saved(c, fake)
+    fake.task += 1
+    assert run(c, fake, req(("user", "b")), "s2") == "restored"

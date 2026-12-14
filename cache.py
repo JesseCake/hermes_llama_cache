@@ -130,6 +130,7 @@ class Cache:
         self._settings: dict[str, tuple] = {}          # profile -> (Settings, when read)
         self._last_start: dict[str, tuple] = {}        # platform -> (root, slot, key) of its last start
         self._session_platform: dict[str, str] = {}    # session id -> platform
+        self._identity: dict[str, str] = {}             # root -> the server identity last checked
         self._parked: list[dict] = []                  # conversations saved when another agent took their slot
 
     # ── hooks ────────────────────────────────────────────────────────────────
@@ -217,6 +218,7 @@ class Cache:
                 return ""
             if info.get("is_processing"):
                 return "busy"
+            self._check_identity(server, root)
             rec = self._slots.get((root, slot))
             if rec is None:
                 rec = self.library.slot_record(root, slot)  # after a restart: what was there before
@@ -533,6 +535,25 @@ class Cache:
         while len(self._starts) > _STARTS_KEPT:
             self._starts.popitem(last=False)
         return hit
+
+    def _check_identity(self, server: Server, root: str) -> None:
+        """If llama-server now runs a different setup (model, build, context, slots, speculative
+        decoding), nothing saved under the old one can be loaded: clear it all at once, rather than
+        finding out one failed load at a time."""
+        try:
+            identity = server.identity()
+        except LlamaError:
+            return
+        if self._identity.get(root) == identity:
+            return
+        self._identity[root] = identity
+        if self.library.check_identity(root, identity):
+            for key in [k for k in self._slots if k[0] == root]:
+                del self._slots[key]
+            self._parked = [p for p in self._parked if p["root"] != root]
+            logger.warning("llama-cache: llama-server at %s now runs a different setup (%s); the saved starts "
+                           "and conversations from before can't be loaded, so they're forgotten and each start "
+                           "is read in full once more", root, identity.split("|", 1)[1])
 
     def _server(self, root: str) -> Server:
         """One client per llama-server."""

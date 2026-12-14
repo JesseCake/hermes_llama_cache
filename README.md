@@ -189,6 +189,26 @@ llama-server -m model.gguf -ngl 99 -fa on -c 131072 --parallel 2 \
 To keep the server running after you log out, start it in `screen` or `tmux`, or as a systemd
 service.
 
+### Behind llama-swap
+
+[llama-swap](https://github.com/mostlygeek/llama-swap) routes requests by model name, but not
+`/slots`, which this plugin needs to save and load. Point Hermes at the model's direct path instead,
+`/upstream/<model>/v1`, where every llama-server endpoint passes straight through:
+
+```yaml
+custom_providers:
+  - name: local
+    base_url: http://llama-host:8080/upstream/qwen-local/v1
+    model: qwen-local
+```
+
+Give the llama-server command in llama-swap's config `--alias qwen-local` (the same name), so
+`/v1/models` reports it under that name and Hermes finds its context size. Any request to an
+upstream path loads that model, swapping out another in the same group, so the plugin's own work
+(keeping slots primed, reloading after a conversation) first asks llama-swap's `/running` and does
+nothing while another model is loaded. To have the model loaded at startup, add it under
+`hooks: on_startup: preload:` in llama-swap's config.
+
 ### Pin each agent to a slot
 
 In each agent's `config.yaml`, give the provider an `id_slot` in its `extra_body`. Agents that talk a

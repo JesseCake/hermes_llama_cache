@@ -41,10 +41,24 @@ class Server:
         self._drafting = False
         self._drafting_at = -1.0
 
-    def _call(self, method: str, path: str, body: Any = None, timeout: float = 10.0) -> Any:
+    def loaded(self) -> bool:
+        """Whether the model is loaded. Always True for a plain llama-server. Behind llama-swap
+        (``http://host:8080/upstream/MODEL``), any request to the upstream path loads the model,
+        swapping out whatever runs instead, so work nobody asked for (priming a slot, reloading after
+        a conversation) asks llama-swap's ``/running`` first and leaves a swapped-out model alone."""
+        proxy, sep, model = self.root.rpartition("/upstream/")
+        if not sep or not model:
+            return True
+        try:
+            running = self._call("GET", "", timeout=3.0, url=proxy + "/running").get("running", [])
+        except (LlamaError, AttributeError):
+            return False
+        return any(r.get("model") == model and r.get("state") == "ready" for r in running)
+
+    def _call(self, method: str, path: str, body: Any = None, timeout: float = 10.0, url: str = "") -> Any:
         """One JSON request; any failure becomes a LlamaError."""
         data = None if body is None else json.dumps(body).encode()
-        req = urllib.request.Request(self.root + path, data=data, method=method)
+        req = urllib.request.Request(url or self.root + path, data=data, method=method)
         req.add_header("Content-Type", "application/json")
         if self.api_key:
             req.add_header("Authorization", f"Bearer {self.api_key}")

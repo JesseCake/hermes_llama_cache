@@ -520,6 +520,8 @@ class Cache:
             return ""
         with self._lock(root, slot):
             server = self._server(root)
+            if not server.loaded():
+                return ""
             try:
                 info = server.slot(slot)
                 if info is None or info.get("is_processing"):
@@ -602,6 +604,9 @@ class Cache:
             return ""
         with self._lock(root, slot):
             server = self._server(root)
+            if not server.loaded():
+                self._quiet.pop((root, slot), None)
+                return ""                              # llama-swap runs another model: leave it be
             try:
                 info = server.slot(slot)
             except LlamaError:

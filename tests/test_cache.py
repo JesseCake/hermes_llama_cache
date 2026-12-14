@@ -14,6 +14,10 @@ class FakeServer:
     def __init__(self):
         self.task, self.calls, self.files = 0, [], {}
         self.setup = "model|build|65536|2|none|drafting"
+        self.is_loaded = True
+
+    def loaded(self):
+        return self.is_loaded
 
     def identity(self):
         return self.setup
@@ -479,3 +483,27 @@ def test_hermes_own_session_end_does_not_mark_an_agent_kept(setup):
     c._session_platform["s1"] = "voice"
     t = c.reload_last_start("voice", delay_s=0, wait=True, keep=False)
     assert t is not None and not any(e["keep"] for e in _entries(c).values())
+
+
+def test_nothing_is_primed_or_reloaded_while_llama_swap_runs_another_model(setup):
+    c, fake = setup
+    saved(c, fake)
+    root = "http://llama:8080"
+    fake.task += 1
+    fake.is_loaded = False
+    assert c._prime(root, 1, now=0) == "" and c._prime(root, 1, now=100) == ""
+    assert c._reload((root, 1, c._home[(root, 1)]["key"]), 0) == ""
+    assert "restore" not in fake.calls
+
+
+def test_loaded_asks_llama_swap_only_for_an_upstream_address(monkeypatch):
+    Server = llama.Server
+    asked = []
+
+    def call(self, method, path, body=None, timeout=10.0, url=""):
+        asked.append(url)
+        return {"running": [{"model": "qwen", "state": "ready"}]}
+    monkeypatch.setattr(Server, "_call", call)
+    assert Server("http://h:8080").loaded() and asked == []
+    assert Server("http://h:8080/upstream/qwen").loaded() and asked == ["http://h:8080/running"]
+    assert not Server("http://h:8080/upstream/coder").loaded()

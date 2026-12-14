@@ -38,6 +38,7 @@ def setup(tmp_path, monkeypatch):
     monkeypatch.setattr(c, "_server", lambda root: fake)
     monkeypatch.setattr(cache_mod, "render_start", lambda server, start, tools, options: (str(start), 42))
     monkeypatch.setattr(c, "settings", lambda: library.Settings(checkpoint_calls=8))
+    monkeypatch.setattr(cache_mod, "PRIME_POLL_S", 3600)   # tests drive the primer by hand
     return c, fake
 
 
@@ -369,3 +370,112 @@ def test_the_same_setup_keeps_what_is_saved(setup):
     saved(c, fake)
     fake.task += 1
     assert run(c, fake, req(("user", "b")), "s2") == "restored"
+
+
+
+# ── one start per agent, the cap, keep ───────────────────────────────────
+
+def _entries(c):
+    return c.library.snapshot()["servers"]["http://llama:8080"]["entries"]
+
+
+def test_an_agents_new_start_replaces_its_old_one(setup):
+    c, fake = setup
+    saved(c, fake)
+    first = next(iter(_entries(c).values()))["file"]
+    system = {"role": "system", "content": "You are helpful. Now with a new tool."}
+    assert run(c, fake, {**req(("user", "a")), "messages": [system] + req(("user", "a"))["messages"][1:]},
+               "s2") == "new"
+    entries = _entries(c)
+    assert len(entries) == 1 and next(iter(entries.values()))["file"] == first
+
+
+def test_the_cap_takes_the_longest_unused_agent_but_never_a_kept_one(tmp_path):
+    lib = library.Library(tmp_path / "i.json", prefix="f")
+    settings = library.Settings(max_snapshots=2)
+    lib.add("r", "voice-start", "f0.bin", 10, 1, "voice/speaker", now=100, keep=True)
+    lib.add("r", "old-start", "f1.bin", 10, 1, "default/cli", now=200)
+    assert lib.choose_file("r", settings, "dean/telegram", now=300) == ("f1.bin", "old-start")
+    lib.add("r", "dean-start", "f1.bin", 10, 1, "dean/telegram", now=300, keep=True)
+    assert lib.choose_file("r", settings, "jesse/telegram", now=400) == (None, None)   # all kept
+    assert lib.choose_file("r", settings, "voice/speaker", now=400) == ("f0.bin", "voice-start")  # its own
+
+
+def test_keep_is_per_platform_or_all():
+    assert library.Settings.from_config({"keep": ["speaker"]}).keeps("speaker")
+    assert not library.Settings.from_config({"keep": ["speaker"]}).keeps("telegram")
+    assert library.Settings.from_config({"keep": True}).keeps("telegram")
+    assert not library.Settings().keeps("telegram")
+
+
+# ── subagents and cron ───────────────────────────────────────────────────
+
+def test_subagents_are_never_saved(setup):
+    c, fake = setup
+    out = c.prepare(req(("user", "a")), base_url=URL, session_id="sub", platform="subagent")
+    assert out == "skipped"
+    fake.task += 1
+    c.after_request(session_id="sub", usage={"prompt_tokens": 50})
+    assert fake.calls == [] and _entries(c) == {}
+
+
+def test_a_subagent_interrupting_a_long_conversation_still_parks_it(setup):
+    c, fake = setup
+    long = req(*[("user", f"q{i}") for i in range(3)])
+    run(c, fake, long, "main", usage={"prompt_tokens": 9000, "output_tokens": 100})
+    fake.calls.clear()
+    c.prepare(req(("user", "task")), base_url=URL, session_id="sub", platform="subagent")
+    assert "save" in fake.calls                        # the main conversation was parked
+
+
+# ── keeping the home agent primed ────────────────────────────────────────
+
+def test_the_home_agent_is_put_back_once_the_slot_goes_quiet(setup):
+    c, fake = setup
+    saved(c, fake)
+    root = "http://llama:8080"
+    assert c._prime(root, 1, now=0) == ""              # nothing else has run: nothing to do
+    fake.task += 3                                     # a background task used the slot
+    assert c._prime(root, 1, now=100) == ""            # seen; waiting for it to stay quiet
+    assert c._prime(root, 1, now=110) == ""
+    assert c._prime(root, 1, now=121) == "primed" and fake.calls == ["restore"]
+    assert c.prepare(req(("user", "b")), base_url=URL, session_id="s2", platform="voice") == "preloaded"
+
+
+def test_priming_waits_while_the_slot_is_busy_or_our_request_is_on_its_way(setup, monkeypatch):
+    c, fake = setup
+    saved(c, fake)
+    root = "http://llama:8080"
+    fake.task += 1
+    real = fake.slot
+    monkeypatch.setattr(fake, "slot", lambda i: {**real(i), "is_processing": True})
+    assert c._prime(root, 1, now=0) == "" and c._prime(root, 1, now=100) == ""
+    monkeypatch.setattr(fake, "slot", real)
+    c.prepare(req(("user", "b")), base_url=URL, session_id="s2", platform="voice")   # in flight
+    assert c._prime(root, 1, now=200) == "" and c._prime(root, 1, now=300) == ""
+
+
+def test_an_agent_that_reloads_on_hang_up_is_kept_and_stays_its_slots_home(setup):
+    c, fake = setup
+    saved(c, fake)
+    c.reload_last_start("voice", delay_s=0, wait=True)
+    assert all(e["keep"] for e in _entries(c).values())
+    root = "http://llama:8080"
+    c.prepare(req(("user", "x")), base_url=URL, session_id="other", platform="cli")  # borrows slot 1
+    assert c._home[(root, 1)]["label"].endswith("voice")
+
+
+def test_an_agents_extra_starts_from_before_are_dropped_on_its_next_save(tmp_path):
+    lib = library.Library(tmp_path / "i.json", prefix="f")
+    lib.add("r", "a1", "f0.bin", 10, 1, "voice/speaker", now=100)
+    lib.add("r", "a2", "f1.bin", 10, 1, "voice/speaker", now=200)
+    lib.add("r", "a3", "f0.bin", 10, 1, "voice/speaker", now=300, per_agent=1)
+    assert list(lib.snapshot()["servers"]["r"]["entries"]) == ["a3"]
+
+
+def test_hermes_own_session_end_does_not_mark_an_agent_kept(setup):
+    c, fake = setup
+    saved(c, fake)
+    c._session_platform["s1"] = "voice"
+    t = c.reload_last_start("voice", delay_s=0, wait=True, keep=False)
+    assert t is not None and not any(e["keep"] for e in _entries(c).values())

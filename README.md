@@ -71,17 +71,24 @@ assistant that answers in under a second and one that goes quiet for half a minu
    with the conversation's first request, as it would be anyway, and the slot is saved right after
    that request. llama-server checkpoints the message boundaries as it reads, so the saved file
    serves any later conversation with the same start: nothing is read twice.
-5. **Freshness, so the right starts stay.** Each load adds 1 to a snapshot's freshness, which halves
-   every day; when the library is full, the least fresh snapshot is overwritten, so a start that ran
-   once goes first. The agents you use every day keep their places.
+5. **Every agent keeps its own start.** Each agent (a profile on a platform: `voice/discord`,
+   `default/telegram`) keeps exactly one saved start, its newest. When its tools, skills or system
+   prompt change, the new start overwrites that agent's own file, so agents never compete for files
+   and nothing stale lingers. A safety cap (`max_snapshots`, 16) only guards against a flood of
+   one-off agents: if it's ever reached, the agent unused for longest gives up its file, never one
+   marked keep. Subagents (`delegate_task`) and cron jobs are never saved: their prompts are one-offs.
 6. **A conversation survives another agent.** When another agent's message is about to land on a
    slot holding a long conversation (two people sharing a slot, say), that conversation is saved
    first. Its next message loads it back and only the new words are read: 0.8 s instead of reading
    the whole conversation again. Short conversations aren't saved; they're quick to read again.
-7. **Ready before you ask.** When a conversation ends after a long run, its start can be loaded
-   straight back into the slot while nothing is happening, so the next conversation continues from
-   the slot with no load at all. Other plugins trigger this when they know a conversation is over (a smart-speaker
-   plugin calls it on hang-up), and the plugin does it itself when Hermes reports a session ended.
+7. **Ready before you ask.** Each slot has a home agent: the main agent that used it last. When
+   something else has used the slot (a background task such as titling a chat, a subagent, another
+   program) and it has been quiet for 20 seconds, the home agent's start is loaded back, so its next
+   conversation continues from the slot with no load at all. Other plugins can ask for this straight
+   away when they know a conversation is over (a smart-speaker plugin calls it on hang-up), and the
+   plugin does it itself when Hermes reports a session ended. An agent that asks for this is kept
+   automatically: its saved start is never taken by the safety cap, and it stays its slot's home
+   when another agent borrows the slot.
 
 Everything is decided per request and fails safe: if anything goes wrong, the request goes ahead
 exactly as it would have without the plugin.
@@ -133,7 +140,7 @@ set of names and overwrites them in turn, so nothing piles up; nothing else in t
 
 | Files | How many | Size each | Overwritten when |
 | --- | --- | --- | --- |
-| `hermes-llama-cache-0.bin` ... | up to `max_snapshots` (8) | the start, 250-400 MB | the library is full: the least fresh goes |
+| `hermes-llama-cache-0.bin` ... | one per agent, at most `max_snapshots` (16) | the start, 250-400 MB | the agent's start changes: its own file is reused |
 | `hermes-llama-cache-park-0.bin` ... | up to `park_files` (2) | the whole conversation: 0.6-1 GB for 15-45K tokens | all are in use: the oldest goes |
 
 So with the defaults the folder levels off at a few GB, more if very long conversations get saved.
@@ -213,8 +220,15 @@ All optional, in an agent's `config.yaml`:
 ```yaml
 llama_cache:
   enabled: true          # false turns it off for this agent
-  max_snapshots: 8       # per server; the least fresh is overwritten when full
-  half_life_hours: 24    # how fast freshness fades
+  starts_per_agent: 1    # saved starts each agent keeps; a new start replaces its oldest
+  max_snapshots: 16      # safety cap per server; at the cap the agent unused longest gives up its file
+  keep: false            # true (or a list of platforms, e.g. [discord]): never give up this agent's
+                         # start at the cap, and keep it as its slot's home. Agents whose plugin
+                         # reloads their start after each conversation are kept automatically
+  skip_platforms: [subagent, cron]  # never saved or parked: their prompts are one-offs
+  prime_idle_seconds: 20 # load a slot's home agent back this long after something else used the
+                         # slot and went quiet (0 turns this off)
+  half_life_hours: 24    # how fast freshness fades (shown by status; breaks ties at the cap)
   save_after_seen: 1     # save a new start after its 1st request (2: wait for a 2nd sighting)
   checkpoint_calls: 8    # after fewer model calls than this, trust llama-server's own checkpoint
                          # (keep it well under --ctx-checkpoints, default 32; 0 always loads)
@@ -229,15 +243,15 @@ Settings are re-read every 30 seconds, so changes need no restart.
 ## Commands
 
 ```bash
-hermes llama-cache status    # the saved starts, freshest first: agent, size, freshness, loads, last use
+hermes llama-cache status    # the saved starts, freshest first: agent, size, freshness, loads, last use, keep
 hermes llama-cache clear     # forget them all; the files on the server are reused as new ones are saved
 ```
 
 ```
-llama-cache: up to 8 saved starts per server, freshness halves every 24 h, a start is saved on sighting 1
+llama-cache: 1 saved start per agent, a safety cap of 16 per server; kept in this profile: none; never saved: subagent, cron; home agents primed after 20 s
 
 http://llama-host:8080: 3 saved, 1 seen once
-  voice/discord                 12,705 tokens    331 MB  freshness  6.12    41 loads  last 3m ago  hermes-llama-cache-0.bin
+  voice/discord                 12,705 tokens    331 MB  freshness  6.12    41 loads  last 3m ago  hermes-llama-cache-0.bin  keep
   default/telegram              14,210 tokens    368 MB  freshness  2.40    12 loads  last 1h ago  hermes-llama-cache-1.bin
   research/cli                   9,877 tokens    256 MB  freshness  0.71     2 loads  last 9h ago  hermes-llama-cache-2.bin
 ```
@@ -330,7 +344,7 @@ Log lines are in each agent's `logs/agent.log`, all starting `llama-cache:`.
 | `llama-server at ... now runs a different setup (...)` | llama-server was restarted with other settings (context, slots, speculative decoding), a new model or a new build. Everything saved before was forgotten, since it can't be loaded; each agent's next conversation reads its start once and saves it again |
 | `couldn't load hermes-llama-cache-N.bin (...); dropping it from the library` | llama-server refused one file (changed or damaged). It's forgotten and the start is read in full instead |
 | `prompt start changed (system prompt) for ...` | The agent's start differs from last time, so it's read in full once and saved right after. Normal once after a restart, or a settings, skills or memory-note change. On every conversation means something puts per-conversation text in the system prompt: check that `privacy.redact_pii` is on and that no plugin adds per-session text |
-| Still slow on the first message after a quiet spell | `hermes llama-cache status`: if the agent isn't listed, its start was pushed out by fresher ones (raise `max_snapshots`), or it changed since (a skill or instruction edit, a Hermes update that changed bundled skills): the next message saves it again |
+| Still slow on the first message after a quiet spell | `hermes llama-cache status`: if the agent isn't listed, the safety cap was reached (raise `max_snapshots`, or set `keep: true` for that agent), or it changed since (a skill or instruction edit, a Hermes update that changed bundled skills): the next message saves it again |
 | Every request of a conversation says `loaded the saved start` | Something else is using the slot between turns (another agent or a background task). Give the busy agent its own slot, or move background tasks to the shared one |
 | The server's disk fills up | Lower `max_snapshots` or `park_files`. Files past the new limit are no longer used but stay: delete them by hand in the slot folder (`hermes-llama-cache-N.bin`, `-park-N.bin`), then `hermes llama-cache clear` |
 | Out of memory on the server | The plugin uses no server memory beyond the slots you already have. If memory is tight, keep `--cache-ram 0` and a quantised KV cache, as in the example |
@@ -342,7 +356,7 @@ Log lines are in each agent's `logs/agent.log`, all starting `llama-cache:`.
 | `__init__.py` | Registers the request middleware, the after-request and session-end hooks, and the command |
 | `prefix.py` | Moves the changing end of the system prompt into its own message (and the date into another), sorts the tools |
 | `cache.py` | The decision before each request (continue, resume, load, save after), the slot records, saving and loading conversations, reloading after a conversation |
-| `library.py` | The index: snapshots, freshness, which file to reuse, and what each slot holds |
+| `library.py` | The index: snapshots, freshness, each agent's file, the cap, and what each slot holds |
 | `llama.py` | The llama-server calls: slots, save and restore, rendering and tokenizing the start |
 | `cli.py` | `hermes llama-cache status` and `clear` |
 | `tests/` | `python -m pytest tests` (needs pytest only) |

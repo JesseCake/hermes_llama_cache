@@ -38,8 +38,11 @@ def status(library: Library, settings: Settings) -> int:
     """Print each server's saved starts, freshest first."""
     data = library.snapshot()
     now = time.time()
-    print(f"llama-cache: up to {settings.max_snapshots} saved starts per server, freshness halves every "
-          f"{settings.half_life_hours:g} h, a start is saved on sighting {settings.save_after_seen}"
+    keep = settings.keep if isinstance(settings.keep, list) else ("all" if settings.keep else "none")
+    print(f"llama-cache: {settings.starts_per_agent} saved start per agent, a safety cap of "
+          f"{settings.max_snapshots} per server; kept in this profile: {', '.join(keep) if isinstance(keep, list) else keep}; "
+          f"never saved: {', '.join(settings.skip_platforms) or 'nothing'}; home agents primed after "
+          f"{settings.prime_idle_seconds:g} s"
           f"{'' if settings.enabled else '  (off in this profile)'}")
     if not data["servers"]:
         print("Nothing saved yet.")
@@ -52,7 +55,7 @@ def status(library: Library, settings: Settings) -> int:
             fresh = decayed(e["score"], e["scored_at"], now, settings.half_life_hours)
             print(f"  {e.get('label', '?'):28s} {e['tokens']:>7,} tokens {e.get('bytes', 0) / 1e6:6.0f} MB  "
                   f"freshness {fresh:5.2f}  {e.get('hits', 0):>4} loads  last {_ago(e['last_used'])}  "
-                  f"{e['file']}")
+                  f"{e['file']}{'  keep' if e.get('keep') else ''}")
     return 0
 
 

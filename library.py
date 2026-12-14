@@ -2,9 +2,14 @@
 
 Each snapshot is a slot state llama-server saved to a file in its ``--slot-save-path``. The server
 can't delete those files, so a fixed set of names is reused (``hermes-llama-cache-0.bin`` up to
-``max_snapshots``): when the library is full, the snapshot with the lowest freshness is overwritten.
-Freshness rises by 1 each time a snapshot is used and halves every ``half_life_hours``, so what's used
-daily stays and a one-off fades out first. A new start is saved after its first request by default;
+``max_snapshots``).
+
+Every agent (``profile/platform``) keeps its own saved start: ``starts_per_agent`` of them, 1 by
+default. When an agent's start changes (its tools, skills or system prompt), the new one overwrites
+that agent's own file, so agents never compete for files and nothing goes stale. ``max_snapshots`` is
+only a safety cap against a flood of one-off agents: if it's ever reached, the agent unused for longest
+gives up its file, never one marked ``keep``. Freshness (+1 per load, halving every ``half_life_hours``)
+is shown by ``status`` and breaks ties. A new start is saved after its first request by default;
 ``save_after_seen`` above 1 waits for more sightings first.
 
 The index lives on this machine (one JSON file, locked while it's changed), shared by every profile
@@ -21,7 +26,7 @@ import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Any, Iterator, Optional
 
 FILE_PREFIX = "hermes-llama-cache-"
 SEEN_FORGET_S = 7 * 24 * 3600  # a start seen once and not again within a week starts counting afresh
@@ -32,7 +37,11 @@ class Settings:
     """A profile's ``llama_cache`` settings; see the README for each."""
 
     enabled: bool = True
-    max_snapshots: int = 8
+    max_snapshots: int = 16      # a safety cap on saved starts per server; each agent keeps its own
+    starts_per_agent: int = 1    # saved starts each agent (profile/platform) keeps; its newest replace its oldest
+    keep: Any = False            # True, or a list of platforms: this profile's agents are never evicted by the cap
+    skip_platforms: tuple = ("subagent", "cron")  # never saved or parked: their prompts are one-offs
+    prime_idle_seconds: float = 20.0  # put a slot's home agent back this long after something else used it (0: off)
     half_life_hours: float = 24.0
     save_after_seen: int = 1   # save a new start the first time it's seen (after that request)
     checkpoint_calls: int = 8   # trust llama-server's own checkpoint for fewer calls than this since a load
@@ -47,12 +56,23 @@ class Settings:
         with contextlib.suppress(TypeError, ValueError):
             s.enabled = bool(cfg.get("enabled", s.enabled))
             s.max_snapshots = max(1, int(cfg.get("max_snapshots", s.max_snapshots)))
+            s.starts_per_agent = max(1, int(cfg.get("starts_per_agent", s.starts_per_agent)))
+            keep = cfg.get("keep", s.keep)
+            s.keep = [str(p) for p in keep] if isinstance(keep, (list, tuple)) else bool(keep)
+            skip = cfg.get("skip_platforms", s.skip_platforms)
+            if isinstance(skip, (list, tuple)):
+                s.skip_platforms = tuple(str(p) for p in skip)
+            s.prime_idle_seconds = max(0.0, float(cfg.get("prime_idle_seconds", s.prime_idle_seconds)))
             s.half_life_hours = max(0.1, float(cfg.get("half_life_hours", s.half_life_hours)))
             s.save_after_seen = max(1, int(cfg.get("save_after_seen", s.save_after_seen)))
             s.checkpoint_calls = max(0, int(cfg.get("checkpoint_calls", s.checkpoint_calls)))
             s.park_min_tokens = max(0, int(cfg.get("park_min_tokens", s.park_min_tokens)))
             s.park_files = max(0, int(cfg.get("park_files", s.park_files)))
         return s
+
+    def keeps(self, platform: str) -> bool:
+        """Whether this profile's agent on *platform* is protected from the safety cap."""
+        return platform in self.keep if isinstance(self.keep, list) else bool(self.keep)
 
 
 def cache_dir() -> Path:
@@ -128,18 +148,33 @@ class Library:
             rec["last"] = now
             return rec["count"] >= settings.save_after_seen
 
-    def choose_file(self, root: str, settings: Settings, now: Optional[float] = None) -> tuple[str, Optional[str]]:
-        """``(file name for a new snapshot, key it evicts or None)``."""
+    def choose_file(self, root: str, settings: Settings, label: str = "",
+                    now: Optional[float] = None) -> tuple[Optional[str], Optional[str]]:
+        """``(file name for *label*'s new snapshot, key it replaces or None)``; ``(None, None)`` when
+        the cap is reached and every saved start is marked keep.
+
+        1. The agent already has ``starts_per_agent`` saved: its least recently used one is replaced
+           (its start changed: tools, skills, system prompt).
+        2. Otherwise a free file name under the cap.
+        3. Otherwise the cap is reached: the start unused for longest that isn't marked keep."""
         now = time.time() if now is None else now
         with self._locked() as data:
             entries = self._server(data, root)["entries"]
+            own = sorted((k for k, e in entries.items() if label and e.get("label") == label),
+                         key=lambda k: entries[k].get("last_used", 0))
+            if len(own) >= settings.starts_per_agent:
+                return entries[own[0]]["file"], own[0]
             used = {e["file"] for e in entries.values()}
             for i in range(settings.max_snapshots):
                 name = f"{self.prefix}{i}.bin"
                 if name not in used:
                     return name, None
-            victim = min(entries, key=lambda k: decayed(entries[k]["score"], entries[k]["scored_at"], now,
-                                                        settings.half_life_hours))
+            others = [k for k, e in entries.items() if not e.get("keep")]
+            if not others:
+                return None, None
+            victim = min(others, key=lambda k: (entries[k].get("last_used", 0),
+                                                decayed(entries[k]["score"], entries[k]["scored_at"], now,
+                                                        settings.half_life_hours)))
             return entries[victim]["file"], victim
 
     def slot_record(self, root: str, slot: int) -> Optional[dict]:
@@ -159,15 +194,23 @@ class Library:
                 slots[str(slot)] = {k: rec.get(k) for k in keep if rec.get(k) is not None}
 
     def add(self, root: str, key: str, file: str, tokens: int, size: int, label: str,
-            now: Optional[float] = None) -> None:
-        """Record a newly saved start in *file*, replacing whatever that file held before."""
+            now: Optional[float] = None, keep: bool = False, per_agent: int = 0) -> None:
+        """Record a newly saved start in *file*, replacing whatever that file held before. *keep*
+        protects it from the safety cap (its own agent's newer start still replaces it). With
+        *per_agent*, the agent's older starts beyond that many are forgotten (their files are free)."""
         now = time.time() if now is None else now
         with self._locked() as data:
             srv = self._server(data, root)
             for k in [k for k, e in srv["entries"].items() if e["file"] == file]:
                 del srv["entries"][k]
             srv["entries"][key] = {"file": file, "tokens": tokens, "bytes": size, "label": label,
-                                   "score": 1.0, "scored_at": now, "hits": 0, "created": now, "last_used": now}
+                                   "score": 1.0, "scored_at": now, "hits": 0, "created": now, "last_used": now,
+                                   "keep": bool(keep)}
+            if per_agent:
+                own = sorted((k for k, e in srv["entries"].items() if e.get("label") == label),
+                             key=lambda k: srv["entries"][k].get("last_used", 0), reverse=True)
+                for k in own[per_agent:]:
+                    del srv["entries"][k]
             srv["seen"].pop(key, None)
 
     def used(self, root: str, key: str, settings: Settings, now: Optional[float] = None) -> None:
@@ -179,6 +222,13 @@ class Library:
                 e["score"] = decayed(e["score"], e["scored_at"], now, settings.half_life_hours) + 1.0
                 e["scored_at"] = e["last_used"] = now
                 e["hits"] = e.get("hits", 0) + 1
+
+    def set_keep(self, root: str, key: str) -> None:
+        """Protect a saved start from the safety cap."""
+        with self._locked() as data:
+            e = self._server(data, root)["entries"].get(key)
+            if e:
+                e["keep"] = True
 
     def forget(self, root: str, key: str) -> None:
         """Drop a saved start (its file was missing or wrong); the file name is free to reuse."""

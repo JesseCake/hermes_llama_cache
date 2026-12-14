@@ -44,6 +44,7 @@ logger = logging.getLogger(__name__)
 
 _TEMPLATE_OPTIONS = ("chat_template_kwargs", "reasoning_effort")
 _STARTS_KEPT = 32
+PRIME_POLL_S = 5.0     # how often the primer looks at the slots
 
 
 def _h(value: Any) -> str:
@@ -78,6 +79,7 @@ _DECISIONS = {
     "new": "a start the library doesn't have; llama-server reads it now, and it's saved straight after",
     "seen": "a start not saved yet; counted (save_after_seen asks to wait for more sightings)",
     "busy": "the slot is busy with another request; left to llama-server",
+    "skipped": "a subagent or cron run (skip_platforms): nothing saved for it",
 }
 
 PARK_KEEP_S = 6 * 3600  # a conversation parked longer than this is assumed finished
@@ -94,6 +96,11 @@ def opening_messages(messages: list) -> list:
             continue
         break
     return out
+
+
+def _skipped(owner: str, settings: Settings) -> bool:
+    """Whether *owner* (``profile/platform``) runs on a platform in ``skip_platforms``."""
+    return owner.rsplit("/", 1)[-1] in settings.skip_platforms
 
 
 def slot_of(request: dict) -> Optional[int]:
@@ -129,6 +136,10 @@ class Cache:
         self._guard = threading.Lock()                 # for the two dicts above
         self._settings: dict[str, tuple] = {}          # profile -> (Settings, when read)
         self._last_start: dict[str, tuple] = {}        # platform -> (root, slot, key) of its last start
+        self._home: dict[tuple, dict] = {}             # (root, slot) -> its home agent: key, label, idle_s
+        self._quiet: dict[tuple, tuple] = {}           # (root, slot) -> (job number, when first seen idle)
+        self._primer: Optional[threading.Thread] = None
+        self._kept: set = set()                        # platforms that reload their start on hang-up
         self._session_platform: dict[str, str] = {}    # session id -> platform
         self._identity: dict[str, str] = {}             # root -> the server identity last checked
         self._parked: list[dict] = []                  # conversations saved when another agent took their slot
@@ -235,8 +246,13 @@ class Cache:
                                  keep=rec)
             owner = "/".join(x for x in (_profile(), platform) if x) or "agent"
             parked = self._find_parked(root, slot, session_id, sig)
-            if ours and rec.get("owner") and rec["owner"] != owner and not rec.get("start"):
+            if (ours and rec.get("owner") and rec["owner"] != owner and not rec.get("start")
+                    and not _skipped(rec["owner"], settings)):
                 self._park(server, root, slot, rec, settings, keep=parked)
+            if _skipped(owner, settings):
+                # A subagent or cron run: its prompt is a one-off, so nothing is saved for it. It only
+                # leaves a record that the slot moved on (the agent it displaced loads back after).
+                return self._ran(root, slot, session_id, sig, "", 0, "skipped", owner=owner)
             if parked:
                 done = self._unpark(server, root, slot, parked)
                 if done:
@@ -251,6 +267,7 @@ class Cache:
             if platform:
                 self._last_start[platform] = (root, slot, key)
                 self._session_platform[session_id or ""] = platform
+            self._note_home(root, slot, key, owner, settings)
             if ours and rec.get("start") == key:
                 return self._ran(root, slot, session_id, sig, anchor, 0, "preloaded", owner=owner,
                                  start_tokens=tokens, key=key)
@@ -312,7 +329,9 @@ class Cache:
         now = time.time()
         self._parked = [p for p in self._parked if now - p["at"] < PARK_KEEP_S]
         for p in self._parked:
-            psig = p["rec"]["sig"]
+            psig = p["rec"].get("sig")
+            if not psig:
+                continue                               # a record from before a restart: nothing to match
             if (p["root"] == root and p["slot"] == slot and p["session"] == (session_id or "")
                     and sig[:len(psig)] == psig):
                 return p
@@ -401,57 +420,62 @@ class Cache:
                         "next request if the slot is still its", slot, theirs, prompt, label)
             rec["save_wanted"] = (key, label)
             return
-        settings = self.settings()
         with self._lock(root, slot):
-            if self.library.lookup(root, key):
-                return
             server = self._server(root)
-            file, evicts = self.library.choose_file(root, settings)
-            t = time.monotonic()
             try:
                 now_task = server.slot(slot).get("id_task")
-                if now_task != rec.get("task"):
-                    logger.info("llama-cache: slot %d moved on (job %s, ours %s); saving %s's start at its "
-                                "next request if the slot is still its", slot, now_task, rec.get("task"), label)
-                    rec["save_wanted"] = (key, label)
-                    return
-                out = server.save(slot, file)
             except LlamaError as exc:
                 logger.info("llama-cache: didn't save %s's start: %s", label, exc)
-                if exc.status:
-                    self._turn_off(root, f"llama-server won't save slots ({exc}); start it with "
-                                         "--slot-save-path DIR")
                 return
-            evicted = self.library.lookup(root, evicts) if evicts else None
-            self.library.add(root, key, file, tokens=int(out.get("n_saved") or 0),
-                             size=int(out.get("n_written") or 0), label=label)
-            logger.info("llama-cache: saved the start of %s (with its first exchange, %s tokens, %.0f MB) as %s "
-                        "in %.1f s%s", label, out.get("n_saved"), (out.get("n_written") or 0) / 1e6, file,
-                        time.monotonic() - t, f", replacing {evicted.get('label')}" if evicted else "")
+            if now_task != rec.get("task"):
+                logger.info("llama-cache: slot %d moved on (job %s, ours %s); saving %s's start at its "
+                            "next request if the slot is still its", slot, now_task, rec.get("task"), label)
+                rec["save_wanted"] = (key, label)
+                return
+            self._write_start(server, root, slot, key, label, "with its first exchange")
 
     def _save_now(self, server: Server, root: str, slot: int, rec: dict, key: str, label: str) -> None:
         """Save the slot, known to hold this conversation (start included), as the start's snapshot.
         Called with the slot's lock held, before the conversation's next request runs."""
+        self._write_start(server, root, slot, key, label, "with its conversation so far")
+
+    def _write_start(self, server: Server, root: str, slot: int, key: str, label: str, what: str) -> None:
+        """Save the slot as *label*'s start (the caller holds the slot's lock and knows the slot holds
+        it). It goes in the agent's own file if it has one (its start changed), else a free one; at the
+        safety cap, in the file of the agent unused for longest that isn't marked keep."""
         if self.library.lookup(root, key):
             return
         settings = self.settings()
-        file, evicts = self.library.choose_file(root, settings)
+        file, replaces = self.library.choose_file(root, settings, label)
+        if file is None:
+            logger.warning("llama-cache: didn't save %s's start: all %d saved starts are marked keep "
+                           "(raise max_snapshots)", label, settings.max_snapshots)
+            return
+        replaced = self.library.lookup(root, replaces) if replaces else None
         t = time.monotonic()
         try:
             out = server.save(slot, file)
         except LlamaError as exc:
             logger.info("llama-cache: didn't save %s's start: %s", label, exc)
+            if exc.status:
+                self._turn_off(root, f"llama-server won't save slots ({exc}); start it with --slot-save-path DIR")
             return
-        evicted = self.library.lookup(root, evicts) if evicts else None
         self.library.add(root, key, file, tokens=int(out.get("n_saved") or 0),
-                         size=int(out.get("n_written") or 0), label=label)
-        logger.info("llama-cache: saved the start of %s (with its conversation so far, %s tokens, %.0f MB) as "
-                    "%s in %.1f s%s", label, out.get("n_saved"), (out.get("n_written") or 0) / 1e6, file,
-                    time.monotonic() - t, f", replacing {evicted.get('label')}" if evicted else "")
+                         size=int(out.get("n_written") or 0), label=label, keep=self._keeps(label, settings),
+                         per_agent=settings.starts_per_agent)
+        if replaced is None:
+            note = ""
+        elif replaced.get("label") == label:
+            note = ", replacing its previous start"
+        else:
+            note = f", replacing {replaced.get('label')} (the safety cap of {settings.max_snapshots} was reached)"
+        logger.info("llama-cache: saved the start of %s (%s, %s tokens, %.0f MB) as %s in %.1f s%s", label, what,
+                    out.get("n_saved"), (out.get("n_written") or 0) / 1e6, file, time.monotonic() - t, note)
 
     # ── reloading after a conversation ───────────────────────────────────────
 
-    def reload_last_start(self, platform: str, delay_s: float = 1.5, wait: bool = False) -> Optional[threading.Thread]:
+    def reload_last_start(self, platform: str, delay_s: float = 1.5, wait: bool = False,
+                          keep: bool = True) -> Optional[threading.Thread]:
         """Load the saved start this platform's agent used last back into its slot, in the background.
 
         Called when a conversation ends (the speakers call it on hang-up). The next conversation then
@@ -461,6 +485,14 @@ class Cache:
         target = self._last_start.get(platform or "")
         if not target:
             return None
+        if keep:
+            # A plugin that asks for its agent's start back after every conversation (a speaker on
+            # hang-up) marks an agent worth keeping. Hermes' own session-end report doesn't.
+            self._kept.add(platform)
+            self.library.set_keep(target[0], target[2])
+            home = self._home.get((target[0], target[1]))
+            if home and home["key"] == target[2]:
+                home["keep"] = True
         thread = threading.Thread(target=self._reload, args=(target, delay_s), daemon=True,
                                   name=f"llama-cache-reload-{platform}")
         thread.start()
@@ -473,7 +505,7 @@ class Cache:
         the gateway, so plugins that know better call reload_last_start themselves)."""
         platform = self._session_platform.pop(session_id or "", "")
         if platform:
-            self.reload_last_start(platform)
+            self.reload_last_start(platform, keep=False)
 
     def _reload(self, target: tuple, delay_s: float) -> str:
         """The background half of reload_last_start: "reloaded", "not needed" (llama-server can
@@ -498,23 +530,98 @@ class Cache:
                     logger.debug("llama-cache: no reload needed for slot %d: llama-server's own checkpoint "
                                  "still covers the next conversation", slot)
                     return "not needed"
-                t = time.monotonic()
-                out = server.restore(slot, entry["file"])
-                if out.get("n_restored") != entry.get("tokens"):
-                    self.library.forget(root, key)
-                    return ""
-                info = server.slot(slot)
             except LlamaError as exc:
                 logger.warning("llama-cache: couldn't reload %s (%s)", entry["file"], exc)
                 return ""
-            self._slots[(root, slot)] = {"sig": [], "task": (info or {}).get("id_task"), "start": key,
-                                         "anchor": None, "calls": 0, "key": key}
-            self.library.set_slot_record(root, slot, self._slots[(root, slot)])
-            self.library.used(root, key, self.settings())
-            logger.info("llama-cache: reloaded the start of %s (%d tokens) into slot %d in %.2f s, ready "
-                        "for the next conversation", entry.get("label"), entry["tokens"], slot,
-                        time.monotonic() - t)
-            return "reloaded"
+            return "reloaded" if self._put_start(server, root, slot, key, entry, "ready for the next conversation") else ""
+
+    def _put_start(self, server: Server, root: str, slot: int, key: str, entry: dict, why: str) -> bool:
+        """Load a saved start into an idle slot between conversations (the caller holds the slot's
+        lock) and record that the slot holds just that start, so the next request finds it
+        "preloaded"."""
+        t = time.monotonic()
+        try:
+            out = server.restore(slot, entry["file"])
+            if out.get("n_restored") != entry.get("tokens"):
+                self.library.forget(root, key)
+                return False
+            info = server.slot(slot)
+        except LlamaError as exc:
+            logger.warning("llama-cache: couldn't load %s (%s)", entry["file"], exc)
+            return False
+        self._slots[(root, slot)] = {"sig": [], "task": (info or {}).get("id_task"), "start": key,
+                                     "anchor": None, "calls": 0, "key": key, "owner": entry.get("label")}
+        self.library.set_slot_record(root, slot, self._slots[(root, slot)])
+        self.library.used(root, key, self.settings())
+        logger.info("llama-cache: reloaded the start of %s (%d tokens) into slot %d in %.2f s, %s",
+                    entry.get("label"), entry["tokens"], slot, time.monotonic() - t, why)
+        return True
+
+    # ── keeping each slot's home agent primed ────────────────────────────────
+
+    def _keeps(self, label: str, settings: Settings) -> bool:
+        """Whether *label*'s agent is kept: ``keep`` in its profile, or it reloads its start on hang-up."""
+        platform = label.rsplit("/", 1)[-1]
+        return settings.keeps(platform) or platform in self._kept
+
+    def _note_home(self, root: str, slot: int, key: str, label: str, settings: Settings) -> None:
+        """The slot's home agent is the main agent that used it last (subagents and cron don't count),
+        except that a kept agent stays home when one that isn't kept borrows its slot."""
+        keep = self._keeps(label, settings)
+        old = self._home.get((root, slot))
+        if old and old["label"] != label and old["keep"] and not keep:
+            return
+        self._home[(root, slot)] = {"key": key, "label": label, "idle_s": settings.prime_idle_seconds,
+                                    "keep": keep}
+        with self._guard:
+            if self._primer is None and settings.prime_idle_seconds > 0:
+                self._primer = threading.Thread(target=self._prime_loop, daemon=True, name="llama-cache-primer")
+                self._primer.start()
+
+    def _prime_loop(self) -> None:
+        while True:
+            time.sleep(PRIME_POLL_S)
+            for root, slot in list(self._home):
+                try:
+                    self._prime(root, slot)
+                except Exception:
+                    logger.debug("llama-cache: priming slot %s failed", slot, exc_info=True)
+
+    def _prime(self, root: str, slot: int, now: Optional[float] = None) -> str:
+        """Put the slot's home agent's start back once something else (a background task, a subagent,
+        another process) has used the slot and it has been quiet for ``prime_idle_seconds``. Returns
+        "primed", or "" when there's nothing to do yet."""
+        now = time.monotonic() if now is None else now
+        home = self._home.get((root, slot))
+        if not home or home["idle_s"] <= 0 or root in self._off:
+            return ""
+        if any(p["root"] == root and p["slot"] == slot for p in list(self._pending.values())):
+            return ""                                  # one of our requests is on its way to the slot
+        entry = self.library.lookup(root, home["key"])
+        if not entry:
+            return ""
+        with self._lock(root, slot):
+            server = self._server(root)
+            try:
+                info = server.slot(slot)
+            except LlamaError:
+                return ""
+            if not info or info.get("is_processing"):
+                self._quiet.pop((root, slot), None)
+                return ""
+            task = info.get("id_task")
+            if (self._slots.get((root, slot)) or {}).get("task") == task:
+                return ""                              # nothing else has run since our last request or load
+            quiet = self._quiet.get((root, slot))
+            if not quiet or quiet[0] != task:
+                self._quiet[(root, slot)] = (task, now)  # something else ran; wait for it to go quiet
+                return ""
+            if now - quiet[1] < home["idle_s"]:
+                return ""
+            self._quiet.pop((root, slot), None)
+            done = self._put_start(server, root, slot, home["key"], entry,
+                                   "its home agent, after something else used the slot")
+            return "primed" if done else ""
 
     # ── helpers ──────────────────────────────────────────────────────────────
 

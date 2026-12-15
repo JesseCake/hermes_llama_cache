@@ -85,8 +85,9 @@ assistant that answers in under a second and one that goes quiet for half a minu
    something else has used the slot (a background task such as titling a chat, a subagent, another
    program) and it has been quiet for 20 seconds, the home agent's start is loaded back, so its next
    conversation continues from the slot with no load at all. Other plugins can ask for this straight
-   away when they know a conversation is over (a smart-speaker plugin calls it on hang-up), and the
-   plugin does it itself when Hermes reports a session ended. An agent that asks for this is kept
+   away when they know a conversation is over (a smart-speaker plugin calls it on hang-up). Hermes'
+   own `on_session_end` isn't used for this: it arrives after every reply, not at the end of a
+   conversation, and reloading then would throw the conversation out of the slot. An agent that asks for this is kept
    automatically: its saved start is never taken by the safety cap, and it stays its slot's home
    when another agent borrows the slot.
 

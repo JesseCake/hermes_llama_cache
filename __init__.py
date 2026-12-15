@@ -17,12 +17,16 @@ logger = logging.getLogger(__name__)
 
 
 def register(ctx) -> None:
-    """Hermes plugin entry point: the request middleware, two hooks, and the command."""
+    """Hermes plugin entry point: the request middleware, a hook, and the command.
+
+    Not ``on_session_end``: Hermes sends it at the end of every turn, not of a conversation, and
+    reloading the start then threw away the conversation in the slot after each reply (a 470 MB
+    read, and the next turn re-reading everything said so far). Plugins that know when a
+    conversation is over call ``reload_last_start`` themselves."""
     from .cache import CACHE
 
     ctx.register_middleware("llm_request", CACHE.on_request)
     ctx.register_hook("post_api_request", CACHE.after_request)
-    ctx.register_hook("on_session_end", CACHE.on_session_end)
     try:
         from . import cli
         ctx.register_cli_command(name="llama-cache", help="Show or clear the saved prompt starts",

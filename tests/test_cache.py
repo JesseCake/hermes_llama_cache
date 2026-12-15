@@ -477,12 +477,31 @@ def test_an_agents_extra_starts_from_before_are_dropped_on_its_next_save(tmp_pat
     assert list(lib.snapshot()["servers"]["r"]["entries"]) == ["a3"]
 
 
-def test_hermes_own_session_end_does_not_mark_an_agent_kept(setup):
+def test_a_reload_hermes_asks_for_does_not_mark_an_agent_kept(setup):
     c, fake = setup
     saved(c, fake)
-    c._session_platform["s1"] = "voice"
     t = c.reload_last_start("voice", delay_s=0, wait=True, keep=False)
     assert t is not None and not any(e["keep"] for e in _entries(c).values())
+
+
+def test_hermes_end_of_turn_hook_is_not_used():
+    """Hermes sends on_session_end after every reply: reloading then emptied the slot mid-conversation."""
+    import importlib
+    import sys
+    from pathlib import Path
+
+    plugin_dir = Path(__file__).resolve().parent.parent
+    sys.path.insert(0, str(plugin_dir.parent))
+    plugin = importlib.import_module(plugin_dir.name)
+    hooks = []
+
+    class Ctx:
+        def register_middleware(self, *a, **k): pass
+        def register_hook(self, name, fn): hooks.append(name)
+        def register_cli_command(self, **k): pass
+
+    plugin.register(Ctx())
+    assert "on_session_end" not in hooks
 
 
 def test_nothing_is_primed_or_reloaded_while_llama_swap_runs_another_model(setup):

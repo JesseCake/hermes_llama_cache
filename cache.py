@@ -140,7 +140,6 @@ class Cache:
         self._quiet: dict[tuple, tuple] = {}           # (root, slot) -> (job number, when first seen idle)
         self._primer: Optional[threading.Thread] = None
         self._kept: set = set()                        # platforms that reload their start on hang-up
-        self._session_platform: dict[str, str] = {}    # session id -> platform
         self._identity: dict[str, str] = {}             # root -> the server identity last checked
         self._parked: list[dict] = []                  # conversations saved when another agent took their slot
 
@@ -266,7 +265,6 @@ class Cache:
             anchor = _h(opening_messages(messages))
             if platform:
                 self._last_start[platform] = (root, slot, key)
-                self._session_platform[session_id or ""] = platform
             self._note_home(root, slot, key, owner, settings)
             if ours and rec.get("start") == key:
                 return self._ran(root, slot, session_id, sig, anchor, 0, "preloaded", owner=owner,
@@ -499,13 +497,6 @@ class Cache:
         if wait:
             thread.join()
         return thread
-
-    def on_session_end(self, session_id: str = "", **_: Any) -> None:
-        """``on_session_end`` hook: Hermes says a session is over; reload its start (rarely sent by
-        the gateway, so plugins that know better call reload_last_start themselves)."""
-        platform = self._session_platform.pop(session_id or "", "")
-        if platform:
-            self.reload_last_start(platform, keep=False)
 
     def _reload(self, target: tuple, delay_s: float) -> str:
         """The background half of reload_last_start: "reloaded", "not needed" (llama-server can

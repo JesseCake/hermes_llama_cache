@@ -183,6 +183,19 @@ class Library:
             rec = self._server(data, root).get("slots", {}).get(str(slot))
             return dict(rec) if rec else None
 
+    def last_start(self, platform: str) -> Optional[tuple]:
+        """(root, slot, key) of the start *platform*'s agent used last, kept across restarts."""
+        with self._locked() as data:
+            hit = data.get("last_start", {}).get(platform)
+            if not hit:
+                return None
+            root, slot, key = hit
+            return (root, slot, key) if key in self._server(data, root)["entries"] else None
+
+    def set_last_start(self, platform: str, root: str, slot: int, key: str) -> None:
+        with self._locked() as data:
+            data.setdefault("last_start", {})[platform] = [root, slot, key]
+
     def set_slot_record(self, root: str, slot: int, rec: Optional[dict]) -> None:
         """Write (or with None, drop) the slot's record; only the fields worth keeping across restarts."""
         keep = ("key", "anchor", "task", "calls", "owner", "session", "tokens", "start_tokens", "start")

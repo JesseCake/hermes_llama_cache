@@ -263,14 +263,15 @@ class Cache:
                 return ""
             key, text, tokens = self._start(server, start, request)
             anchor = _h(opening_messages(messages))
-            if platform:
+            if platform and self._last_start.get(platform) != (root, slot, key):
                 self._last_start[platform] = (root, slot, key)
+                self.library.set_last_start(platform, root, slot, key)
             self._note_home(root, slot, key, owner, settings)
             if ours and rec.get("start") == key:
                 return self._ran(root, slot, session_id, sig, anchor, 0, "preloaded", owner=owner,
                                  start_tokens=tokens, key=key)
             if (ours and not rec.get("start") and not rec.get("distrust") and rec.get("anchor") == anchor
-                    and rec["calls"] < settings.checkpoint_calls):
+                    and rec.get("key") == key and rec["calls"] < settings.checkpoint_calls):
                 # Same opening, short conversations since, nothing else on the slot: llama-server's own
                 # checkpoint at the end of the opening is still there. No load needed.
                 # The library may not have it (its first save was skipped): save after this request.
@@ -480,7 +481,7 @@ class Cache:
         continues straight from the slot: no load, nothing reprocessed. Skipped when the slot is busy or
         the start isn't saved; if anything uses the slot before the next conversation, that one simply
         loads the start itself."""
-        target = self._last_start.get(platform or "")
+        target = self._target(platform)
         if not target:
             return None
         if keep:
@@ -497,6 +498,21 @@ class Cache:
         if wait:
             thread.join()
         return thread
+
+    def ensure_start(self, platform: str, wait: bool = False) -> Optional[threading.Thread]:
+        """A conversation on *platform* is starting (a call picked up, a speaker woken): make sure its
+        agent's start is in the slot before the first request, in the background. Nothing is loaded
+        when the slot already holds it; a request that arrives mid-load waits for the load."""
+        return self.reload_last_start(platform, delay_s=0, wait=wait)
+
+    def _target(self, platform: str) -> Optional[tuple]:
+        """(root, slot, key) of the start *platform*'s agent used last; after a restart, from the index."""
+        target = self._last_start.get(platform or "")
+        if not target and platform:
+            target = self.library.last_start(platform)
+            if target:
+                self._last_start[platform] = target
+        return target
 
     def _reload(self, target: tuple, delay_s: float) -> str:
         """The background half of reload_last_start: "reloaded", "not needed" (llama-server can
@@ -518,8 +534,12 @@ class Cache:
                 if info is None or info.get("is_processing"):
                     return ""
                 rec = self._slots.get((root, slot)) or {}
+                if rec.get("start") == key and rec.get("task") is not None and rec["task"] == info.get("id_task"):
+                    logger.debug("llama-cache: slot %d already holds the start; nothing to load", slot)
+                    return "not needed"
                 if (rec.get("task") is not None and rec["task"] == info.get("id_task") and not rec.get("start")
-                        and not rec.get("distrust") and rec.get("calls", 99) < self.settings().checkpoint_calls):
+                        and rec.get("key") == key and not rec.get("distrust")
+                        and rec.get("calls", 99) < self.settings().checkpoint_calls):
                     logger.debug("llama-cache: no reload needed for slot %d: llama-server's own checkpoint "
                                  "still covers the next conversation", slot)
                     return "not needed"
@@ -709,3 +729,10 @@ def reload_last_start(platform: str) -> bool:
     """For other plugins: when a conversation on *platform* has ended, load its agent's start back
     into the slot, ready for the next one. True if a reload was started."""
     return CACHE.reload_last_start(platform) is not None
+
+
+def ensure_start(platform: str) -> bool:
+    """For other plugins: a conversation on *platform* is starting (a call answered, a speaker woken).
+    Check its agent's start is in the slot, loading it now if not, so it's ready by the first
+    request. True if a check was started."""
+    return CACHE.ensure_start(platform) is not None

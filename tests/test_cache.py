@@ -526,3 +526,52 @@ def test_loaded_asks_llama_swap_only_for_an_upstream_address(monkeypatch):
     assert Server("http://h:8080").loaded() and asked == []
     assert Server("http://h:8080/upstream/qwen").loaded() and asked == ["http://h:8080/running"]
     assert not Server("http://h:8080/upstream/coder").loaded()
+
+
+def _long_conversation(c, fake):
+    turns = [("user", "q")]
+    for i in range(8):
+        run(c, fake, req(*turns), "long")
+        turns += [("assistant", f"r{i}"), ("user", f"q{i}")]
+
+
+def test_pickup_after_the_hang_up_reload_loads_nothing(setup):
+    c, fake = setup
+    saved(c, fake)
+    _long_conversation(c, fake)
+    c.reload_last_start("voice", delay_s=0, wait=True)       # hang-up
+    assert fake.calls == ["restore"]
+    c.ensure_start("voice", wait=True)                        # pickup
+    assert fake.calls == ["restore"]                          # already there: no second load
+    assert run(c, fake, req(("user", "hi")), "s9") == "preloaded"
+
+
+def test_pickup_loads_the_start_when_something_else_used_the_slot(setup):
+    c, fake = setup
+    saved(c, fake)
+    _long_conversation(c, fake)
+    fake.task += 1                                            # another agent used the slot
+    c.ensure_start("voice", wait=True)
+    assert fake.calls == ["restore"]
+    assert run(c, fake, req(("user", "hi")), "s9") == "preloaded"
+
+
+def test_pickup_after_a_restart_finds_the_start_in_the_index(setup, monkeypatch):
+    c, fake = setup
+    saved(c, fake)
+    fake.task += 1
+    fresh = cache_mod.Cache(c.library)                        # Hermes restarted
+    monkeypatch.setattr(fresh, "_server", lambda root: fake)
+    monkeypatch.setattr(fresh, "settings", c.settings)
+    assert fresh.ensure_start("voice", wait=True) is not None
+    assert fake.calls == ["restore"]
+
+
+def test_slot_with_the_same_messages_but_new_tools_is_not_trusted(setup, monkeypatch):
+    c, fake = setup
+    monkeypatch.setattr(cache_mod, "render_start",          # like llama-server: tools are in the text
+                        lambda server, start, tools, options: (str(start) + str(tools), 42))
+    saved(c, fake)
+    changed = req(("user", "b"))
+    changed["tools"] = [{"type": "function", "function": {"name": "x", "parameters": {"at": 1}}}]
+    assert run(c, fake, changed, "s2") != "resumed"

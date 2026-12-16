@@ -333,13 +333,19 @@ After a conversation ends, `reload_last_start(platform)` loads that platform's l
 its slot in the background, unless the slot is busy, or llama-server can resume by itself (step 3)
 and the load would be wasted. The slot is then marked as holding it, so the next conversation's
 first request goes straight through (`preloaded`); if anything ran on the slot in between, or the
-start has changed, it falls back to the steps above. Other plugins
-can call it:
+start has changed, it falls back to the steps above.
+
+When a conversation is about to start (a call answered, a speaker woken), `ensure_start(platform)`
+checks the slot holds that platform's start and, if not, loads it straight away in the background,
+so it's ready before the first request; a request that arrives mid-load waits for it rather than
+starting again. Which start each platform used last is kept in the index, so this works after a
+restart too. Other plugins can call both:
 
 ```python
 import sys
 for module in list(sys.modules.values()):
-    if getattr(module, "__name__", "").endswith(".cache") and hasattr(module, "reload_last_start"):
+    if getattr(module, "__name__", "").endswith(".cache") and hasattr(module, "ensure_start"):
+        module.ensure_start("my_platform")        # a conversation on my_platform is starting
         module.reload_last_start("my_platform")   # after a conversation on my_platform ends
 ```
 

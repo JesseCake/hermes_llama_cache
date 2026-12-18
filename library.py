@@ -47,6 +47,7 @@ class Settings:
     checkpoint_calls: int = 8   # trust llama-server's own checkpoint for fewer calls than this since a load
     park_min_tokens: int = 3000  # save a conversation before another agent takes its slot, if it's this long
     park_files: int = 2          # reused files for those (0 turns it off)
+    drop_date: Any = False       # True, or a list of platforms: leave Hermes' date line out (they stamp their own)
 
     @classmethod
     def from_config(cls, cfg: Optional[dict]) -> "Settings":
@@ -68,7 +69,13 @@ class Settings:
             s.checkpoint_calls = max(0, int(cfg.get("checkpoint_calls", s.checkpoint_calls)))
             s.park_min_tokens = max(0, int(cfg.get("park_min_tokens", s.park_min_tokens)))
             s.park_files = max(0, int(cfg.get("park_files", s.park_files)))
+            drop = cfg.get("drop_date", s.drop_date)
+            s.drop_date = [str(p) for p in drop] if isinstance(drop, (list, tuple)) else bool(drop)
         return s
+
+    def drops_date(self, platform: str) -> bool:
+        """Whether this profile's agent on *platform* gets no date message."""
+        return platform in self.drop_date if isinstance(self.drop_date, list) else bool(self.drop_date)
 
     def keeps(self, platform: str) -> bool:
         """Whether this profile's agent on *platform* is protected from the safety cap."""

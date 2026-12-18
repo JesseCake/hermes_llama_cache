@@ -149,7 +149,11 @@ class Cache:
                    session_id: str = "", **_: Any) -> Optional[dict]:
         """``llm_request`` middleware: make the start byte-stable, then get the slot ready for it.
         Returns prefix.py's rewritten request (or None to leave it as it was)."""
-        result = stabilize_prefix(request, platform=platform)
+        try:
+            drop_date = self.settings().drops_date(platform)
+        except Exception:
+            drop_date = False
+        result = stabilize_prefix(request, platform=platform, drop_date=drop_date)
         req = result["request"] if result else request
         if isinstance(req, dict):
             try:

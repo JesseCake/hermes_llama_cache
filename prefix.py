@@ -13,7 +13,9 @@ also sorted by name so their order can't vary. The model sees the same text.
 
 The date line ("Conversation started: ...") is the one part of that tail that changes by itself, at
 midnight. It goes into a small message of its own after the context block, outside the start that
-llama-cache saves, so a new day costs about 25 tokens instead of the whole start.
+llama-cache saves, so a new day costs about 25 tokens instead of the whole start. With ``drop_date``
+(for platforms that stamp the date and time on every message themselves) it's left out altogether:
+a saved slot holds a date message, so on a later day llama-server can only resume from before it.
 
 The block has to be a message of its own: glued to the front of the first user message, it was
 reprocessed with it every session (measured: about 500 tokens, a second before the first word).
@@ -104,9 +106,11 @@ def context_message(context: str) -> dict:
     return {"role": "user", "content": f"{CONTEXT_OPEN}\n{context}\n{CONTEXT_CLOSE}"}
 
 
-def stabilize_prefix(request: Optional[dict] = None, platform: str = "", **_: Any) -> Optional[dict]:
+def stabilize_prefix(request: Optional[dict] = None, platform: str = "", drop_date: bool = False,
+                     **_: Any) -> Optional[dict]:
     """The request with the system prompt's changing tail moved into a context message (and the date
-    into one of its own), and the tools sorted. None when the request isn't a chat with a system prompt."""
+    into one of its own, or with *drop_date* left out), and the tools sorted. None when the request
+    isn't a chat with a system prompt."""
     if not isinstance(request, dict):
         return None
     messages = request.get("messages")
@@ -126,7 +130,7 @@ def stabilize_prefix(request: Optional[dict] = None, platform: str = "", **_: An
         if u is not None:
             context, dates = split_date(volatile)
             msgs[0] = {**first, "content": stable}
-            if dates:
+            if dates and not drop_date:
                 msgs.insert(u, date_message(dates))
             if context:
                 msgs.insert(u, context_message(context))

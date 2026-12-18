@@ -85,3 +85,10 @@ def test_long_session_rebuild_date_moves_too():
                                                  {"role": "user", "content": "hi"}]})["request"]["messages"]
     assert out[1]["content"] == "<session_context>\nModel: qwen\n</session_context>"
     assert "Friday" in out[2]["content"] and "as of the last context rebuild" in out[2]["content"]
+
+
+def test_drop_date_leaves_the_date_out():
+    out = prefix.stabilize_prefix(_request(), drop_date=True)["request"]["messages"]
+    assert [m["role"] for m in out] == ["system", "user", "user"]
+    assert out[1]["content"].startswith("<session_context>") and "Conversation started" not in out[1]["content"]
+    assert out[2]["content"] == "Is Dean home yet?"

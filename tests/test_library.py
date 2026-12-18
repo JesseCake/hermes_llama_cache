@@ -59,3 +59,10 @@ def test_settings_from_config():
     s = Settings.from_config({"max_snapshots": "4", "half_life_hours": 12, "enabled": False})
     assert (s.max_snapshots, s.half_life_hours, s.enabled, s.save_after_seen) == (4, 12.0, False, 1)
     assert Settings.from_config(None) == Settings()
+
+
+def test_drop_date_setting():
+    assert not Settings().drops_date("supernova_intercom")
+    s = Settings.from_config({"drop_date": ["supernova_intercom"]})
+    assert s.drops_date("supernova_intercom") and not s.drops_date("telegram")
+    assert Settings.from_config({"drop_date": True}).drops_date("telegram")

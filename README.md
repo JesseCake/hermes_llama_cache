@@ -53,7 +53,8 @@ assistant that answers in under a second and one that goes quiet for half a minu
 1. **A byte-stable start.** The changing end of Hermes' system prompt moves into a context message of
    its own, before the conversation's first message, and the tools are sorted by name. The date line
    ("Conversation started: ...") gets a small message of its own after that, so a new day doesn't
-   change the start; it costs about 25 tokens instead. The model sees the same text, and the start is
+   change the start; it costs about 25 tokens instead (`drop_date` leaves it out altogether, for
+   platforms that put the date on every message). The model sees the same text, and the start is
    now identical every time.
 2. **A library of saved starts.** Each agent's start is saved on the server once (llama-server can
    write a slot's whole state, KV cache and recurrent state, to a file). When a conversation starts
@@ -257,6 +258,10 @@ llama_cache:
                          # least this many tokens beyond the start
   park_files: 2          # reused files for those conversations (0 turns this off); use the same
                          # value in every agent, as the files are shared
+  drop_date: false       # true (or a list of platforms, e.g. [supernova_intercom]): leave Hermes'
+                         # "Conversation started" date out, for platforms that stamp the date and
+                         # time on every message themselves. A saved start then resumes from the
+                         # conversation's first message on any day, not only the day it was saved
 ```
 
 Settings are re-read every 30 seconds, so changes need no restart.

@@ -4,7 +4,7 @@
   across sessions;
 - cache.py decides before each request whether the slot already holds it, loads it from the library
   if not, saves new starts after their first request, and saves a long conversation before another
-  agent takes its slot;
+  agent or a side job takes its slot;
 - library.py is the index of saved starts and slot records; llama.py talks to llama-server;
   cli.py is ``hermes llama-cache status|clear``.
 """
@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 
 def register(ctx) -> None:
-    """Hermes plugin entry point: the request middleware, a hook, and the command.
+    """Hermes plugin entry point: the request middleware, two hooks, and the command.
 
     Not ``on_session_end``: Hermes sends it at the end of every turn, not of a conversation, and
     reloading the start then threw away the conversation in the slot after each reply (a 470 MB
@@ -27,6 +27,7 @@ def register(ctx) -> None:
 
     ctx.register_middleware("llm_request", CACHE.on_request)
     ctx.register_hook("post_api_request", CACHE.after_request)
+    ctx.register_hook("pre_auxiliary_call", CACHE.before_side_job)
     try:
         from . import cli
         ctx.register_cli_command(name="llama-cache", help="Show or clear the saved prompt starts",

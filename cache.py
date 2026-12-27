@@ -19,9 +19,16 @@ The order of checks before a request (``prepare``):
 3. ``preloaded``: the slot was loaded with this start after the last conversation ended.
 4. ``resumed``: same agent, same opening, nothing else on the slot, few calls since a load:
    llama-server still has its checkpoint at the end of the opening. Nothing loaded.
-5. ``restored``: the library has this start; load it.
-6. ``new``: the library doesn't have it. The request reads it anyway, and ``after_request`` saves the
+5. ``branched``: the request parts from the conversation in the slot only near its end (Hermes'
+   background review, a retried or trimmed turn). llama-server goes back to its nearest checkpoint;
+   loading the bare start would throw that conversation away.
+6. ``restored``: the library has this start; load it.
+7. ``new``: the library doesn't have it. The request reads it anyway, and ``after_request`` saves the
    slot straight after (``_save_after``). (``seen`` instead when ``save_after_seen`` > 1 asks to wait.)
+
+Hermes' side jobs (titles, memory, compression, plugins' own calls) don't come through ``prepare``.
+``before_side_job`` hears of each one just before it's sent, and saves the conversation it's about to
+overwrite, so that comes back as ``unparked``.
 
 Every failure leaves the request untouched: the cache can only make things faster.
 """
@@ -75,6 +82,8 @@ _DECISIONS = {
     "unparked": "its saved conversation is back in the slot",
     "preloaded": "the slot was loaded with this start after the last conversation; nothing to load",
     "resumed": "the slot still holds this start; llama-server resumes from its checkpoint, nothing loaded",
+    "branched": "parts from the slot's conversation near its end; llama-server goes back to its checkpoint, "
+                "nothing loaded",
     "restored": "loaded the saved start",
     "new": "a start the library doesn't have; llama-server reads it now, and it's saved straight after",
     "seen": "a start not saved yet; counted (save_after_seen asks to wait for more sightings)",
@@ -103,6 +112,24 @@ def _skipped(owner: str, settings: Settings) -> bool:
     return owner.rsplit("/", 1)[-1] in settings.skip_platforms
 
 
+def _shared(a: list, b: list) -> int:
+    """How many leading items *a* and *b* have in common."""
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return n
+
+
+def _intact(rec: Optional[dict], info: Optional[dict]) -> bool:
+    """Whether the slot (*info*, from ``/slots``) still holds what *rec* says we left there: no other job
+    has run on it, and llama-server hasn't emptied it. With a shared pool (``--kv-unified``) a full pool
+    makes it clear idle slots, which leaves the job number as it was but the token count at 0."""
+    return (bool(rec) and bool(info) and rec.get("task") is not None and rec["task"] == info.get("id_task")
+            and info.get("n_prompt_tokens") != 0)
+
+
 def slot_of(request: dict) -> Optional[int]:
     """The slot the request is pinned to (``id_slot``, in ``extra_body`` or at the top), or None."""
     for src in (request.get("extra_body") or {}, request):
@@ -120,6 +147,10 @@ def template_options(request: dict) -> dict:
             if isinstance(src, dict) and key in src:
                 out[key] = src[key]
     return out
+
+
+class PoolFull(LlamaError):
+    """A load failed because other slots fill the shared pool, not because of the file."""
 
 
 class Cache:
@@ -199,6 +230,37 @@ class Cache:
                         "tokens); the next conversation loads it from the library", slot, cached,
                         pending["start_tokens"])
 
+    def before_side_job(self, base_url: str = "", request: Optional[dict] = None, aux_task: str = "",
+                        **_: Any) -> None:
+        """``pre_auxiliary_call`` hook: Hermes is about to send a side job (it waits for this). If the
+        job's slot holds a long conversation of ours, save it first; its next request loads it back."""
+        try:
+            body = (request or {}).get("body")
+            slot, root = slot_of(body) if isinstance(body, dict) else None, server_root(base_url)
+            if slot is None:                           # a big request reaches hooks cut short
+                slot = self._side_job_slot(aux_task)
+            settings = self.settings()
+            if (not settings.enabled or not settings.save_for_side_jobs or slot is None or not root
+                    or root in self._off):
+                return
+            with self._lock(root, slot):
+                rec = self._slots.get((root, slot))
+                if not rec or rec.get("start") or rec.get("task") is None or rec.get("pending"):
+                    return                             # nothing of ours there, or its request is running
+                if _skipped(rec.get("owner") or "", settings):
+                    return
+                server = self._server(root)
+                if not server.loaded():
+                    return
+                info = server.slot(slot)
+                if not _intact(rec, info) or info.get("is_processing"):
+                    return
+                self._check_identity(server, root)
+                if self._slots.get((root, slot)) is rec:
+                    self._park(server, root, slot, rec, settings, by=f"side job {aux_task or '?'}")
+        except Exception:
+            logger.warning("llama-cache: couldn't look after slot for a side job", exc_info=True)
+
     # ── the decision ─────────────────────────────────────────────────────────
 
     def prepare(self, request: dict, base_url: str = "", session_id: str = "", platform: str = "") -> str:
@@ -238,7 +300,7 @@ class Cache:
                 rec = self.library.slot_record(root, slot)  # after a restart: what was there before
                 if rec is not None:
                     self._slots[(root, slot)] = rec
-            ours = bool(rec) and rec.get("task") is not None and rec["task"] == info.get("id_task")
+            ours = _intact(rec, info)
             if (ours and not rec.get("start") and rec.get("sig")
                     and sig[:len(rec["sig"])] == rec["sig"]):
                 if rec.get("save_wanted"):
@@ -256,7 +318,10 @@ class Cache:
                 # A subagent or cron run: its prompt is a one-off, so nothing is saved for it. It only
                 # leaves a record that the slot moved on (the agent it displaced loads back after).
                 return self._ran(root, slot, session_id, sig, "", 0, "skipped", owner=owner)
-            if parked:
+            # How much of the slot's conversation this request repeats (0 if it isn't this agent's).
+            shared = (_shared(sig, rec.get("sig") or [])
+                      if ours and not rec.get("start") and rec.get("owner") == owner else 0)
+            if parked and shared < len(parked["rec"]["sig"]):
                 done = self._unpark(server, root, slot, parked)
                 if done:
                     rec = dict(parked["rec"])
@@ -282,6 +347,10 @@ class Cache:
                 save = None if self.library.lookup(root, key) else (key, owner)
                 return self._ran(root, slot, session_id, sig, anchor, rec["calls"], "resumed",
                                  trusted=tokens, owner=owner, start_tokens=tokens, key=key, save=save)
+            if (shared > len(opening_messages(messages)) and shared * 2 >= len(rec["sig"])
+                    and rec.get("key") == key and not rec.get("distrust")):
+                return self._ran(root, slot, session_id, sig, anchor, rec["calls"], "branched",
+                                 trusted=tokens, owner=owner, start_tokens=tokens, key=key)
             entry = self.library.lookup(root, key)
             save = None
             if entry:
@@ -341,8 +410,8 @@ class Cache:
         return None
 
     def _park(self, server: Server, root: str, slot: int, rec: dict, settings: Settings,
-              keep: Optional[dict] = None) -> None:
-        """Another agent is about to use this slot: save the conversation in it first, if it's long
+              keep: Optional[dict] = None, by: str = "another agent") -> None:
+        """Another agent (or a side job, *by*) is about to use this slot: save the conversation in it first, if it's long
         enough that reading it again would hurt. One of a few reused files; never the one *keep*
         (about to be loaded) is in."""
         said = (rec.get("tokens") or 0) - (rec.get("start_tokens") or 0)
@@ -368,15 +437,15 @@ class Cache:
         self._parked.append({"root": root, "slot": slot, "file": file, "session": rec.get("session", ""),
                              "rec": {k: v for k, v in rec.items() if k not in ("pending", "task")},
                              "tokens": out.get("n_saved"), "at": time.time()})
-        logger.info("llama-cache: another agent needs slot %d; saved %s's conversation (%s tokens) as %s "
-                    "in %.2f s", slot, rec.get("owner"), out.get("n_saved"), file, time.monotonic() - t)
+        logger.info("llama-cache: %s needs slot %d; saved %s's conversation (%s tokens) as %s "
+                    "in %.2f s", by, slot, rec.get("owner"), out.get("n_saved"), file, time.monotonic() - t)
 
     def _unpark(self, server: Server, root: str, slot: int, parked: dict) -> str:
         """Load a saved conversation back into its slot ("unparked"), or "" if that fails. Used once."""
         self._parked.remove(parked)
         t = time.monotonic()
         try:
-            out = server.restore(slot, parked["file"])
+            out = self._load(server, root, slot, parked["file"])
         except LlamaError as exc:
             logger.warning("llama-cache: couldn't load the saved conversation %s (%s)", parked["file"], exc)
             return ""
@@ -386,12 +455,55 @@ class Cache:
                     parked["rec"].get("owner"), slot, out.get("n_restored"), time.monotonic() - t)
         return "unparked"
 
+    def _load(self, server: Server, root: str, slot: int, file: str) -> dict:
+        """``server.restore``, making room first if a shared pool (``--kv-unified``) is full: llama-server
+        clears idle slots for a request but not for a load. Idle slots are emptied one at a time until it
+        fits: slots no main agent lives in (background jobs) first, then other agents' (their long
+        conversation is saved first), a kept agent's never. The caller holds *slot*'s lock."""
+        try:
+            return server.restore(slot, file)
+        except LlamaError as exc:
+            if "space" not in str(exc).lower():
+                raise
+            first = exc
+        homes = {s: h for (r, s), h in list(self._home.items()) if r == root}
+        others = [s for s in server.slots() if s.get("id") != slot and s.get("n_prompt_tokens")]
+        for info in sorted(others, key=lambda s: (s["id"] in homes, s["id"])):
+            other = info["id"]
+            if (homes.get(other) or {}).get("keep"):
+                continue
+            lock = self._lock(root, other)
+            if not lock.acquire(blocking=False):       # in use this moment; never wait on another slot
+                continue
+            try:
+                now, rec = server.slot(other), self._slots.get((root, other))
+                if not now or now.get("is_processing") or (rec or {}).get("pending"):
+                    continue
+                if _intact(rec, now) and not rec.get("start"):
+                    self._park(server, root, other, rec, self.settings(), by=f"slot {slot}'s load")
+                server.erase(other)
+                logger.info("llama-cache: emptied slot %d (%s tokens) to make room for slot %d", other,
+                            now.get("n_prompt_tokens"), slot)
+            finally:
+                lock.release()
+            try:
+                return server.restore(slot, file)
+            except LlamaError as exc:
+                if "space" not in str(exc).lower():
+                    raise
+        if any(s.get("id") != slot and s.get("n_prompt_tokens") for s in server.slots()):
+            raise PoolFull(str(first), first.status)
+        raise first                                    # nothing else in the pool: it's the file
+
     def _restore(self, server: Server, root: str, slot: int, key: str, entry: dict, settings: Settings) -> str:
         """Load a saved start into the slot ("restored"). A file that's missing or the wrong size is
         dropped from the library, and the request reads the start as usual."""
         t = time.monotonic()
         try:
-            out = server.restore(slot, entry["file"])
+            out = self._load(server, root, slot, entry["file"])
+        except PoolFull as exc:
+            logger.warning("llama-cache: no room in the shared pool to load %s's start (%s)", entry.get("label"), exc)
+            return ""                                  # the file is fine: keep it
         except LlamaError as exc:
             logger.warning("llama-cache: couldn't load %s (%s); dropping it from the library", entry["file"], exc)
             self.library.forget(root, key)
@@ -538,10 +650,10 @@ class Cache:
                 if info is None or info.get("is_processing"):
                     return ""
                 rec = self._slots.get((root, slot)) or {}
-                if rec.get("start") == key and rec.get("task") is not None and rec["task"] == info.get("id_task"):
+                if rec.get("start") == key and _intact(rec, info):
                     logger.debug("llama-cache: slot %d already holds the start; nothing to load", slot)
                     return "not needed"
-                if (rec.get("task") is not None and rec["task"] == info.get("id_task") and not rec.get("start")
+                if (_intact(rec, info) and not rec.get("start")
                         and rec.get("key") == key and not rec.get("distrust")
                         and rec.get("calls", 99) < self.settings().checkpoint_calls):
                     logger.debug("llama-cache: no reload needed for slot %d: llama-server's own checkpoint "
@@ -558,7 +670,7 @@ class Cache:
         "preloaded"."""
         t = time.monotonic()
         try:
-            out = server.restore(slot, entry["file"])
+            out = self._load(server, root, slot, entry["file"])
             if out.get("n_restored") != entry.get("tokens"):
                 self.library.forget(root, key)
                 return False
@@ -606,7 +718,8 @@ class Cache:
 
     def _prime(self, root: str, slot: int, now: Optional[float] = None) -> str:
         """Put the slot's home agent's start back once something else (a background task, a subagent,
-        another process) has used the slot and it has been quiet for ``prime_idle_seconds``. Returns
+        another process) has used the slot and it has been quiet for ``prime_idle_seconds``. A slot
+        llama-server emptied to make room is left empty until it's needed. Returns
         "primed", or "" when there's nothing to do yet."""
         now = time.monotonic() if now is None else now
         home = self._home.get((root, slot))
@@ -630,20 +743,36 @@ class Cache:
                 self._quiet.pop((root, slot), None)
                 return ""
             task = info.get("id_task")
-            if (self._slots.get((root, slot)) or {}).get("task") == task:
-                return ""                              # nothing else has run since our last request or load
+            rec = self._slots.get((root, slot))
+            if rec and rec.get("task") == task:
+                # Nothing else has run since our last request or load. If the slot is empty all the same,
+                # llama-server needed the room: loading it back now would push out whoever got it. The
+                # next wake-up (ensure_start) or request sees it's empty and loads it then.
+                return ""
             quiet = self._quiet.get((root, slot))
             if not quiet or quiet[0] != task:
                 self._quiet[(root, slot)] = (task, now)  # something else ran; wait for it to go quiet
                 return ""
             if now - quiet[1] < home["idle_s"]:
                 return ""
-            self._quiet.pop((root, slot), None)
+            self._quiet[(root, slot)] = (task, now)    # if the load fails, wait before the next try
             done = self._put_start(server, root, slot, home["key"], entry,
                                    "its home agent, after something else used the slot")
+            if done:
+                self._quiet.pop((root, slot), None)
             return "primed" if done else ""
 
     # ── helpers ──────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _side_job_slot(aux_task: str) -> Optional[int]:
+        """The slot this profile's config pins *aux_task* to (``auxiliary.TASK.extra_body``), or None."""
+        try:
+            from hermes_cli.config import read_raw_config_readonly
+            task = (read_raw_config_readonly().get("auxiliary") or {}).get(aux_task)
+        except Exception:
+            return None
+        return slot_of(task) if isinstance(task, dict) else None
 
     def _start(self, server: Server, start: list, request: dict) -> tuple[str, str, int]:
         """``(key, text, tokens)`` for the request's start: rendered by the server's template and

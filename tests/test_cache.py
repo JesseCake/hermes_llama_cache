@@ -13,6 +13,7 @@ URL = "http://llama:8080/v1"
 class FakeServer:
     def __init__(self):
         self.task, self.calls, self.files = 0, [], {}
+        self.held = 42                                 # tokens in the slot; 0 once llama-server empties it
         self.setup = "model|build|65536|2|none|drafting"
         self.is_loaded = True
 
@@ -23,10 +24,11 @@ class FakeServer:
         return self.setup
 
     def slot(self, slot_id):
-        return {"id": slot_id, "id_task": self.task, "is_processing": False}
+        return {"id": slot_id, "id_task": self.task, "is_processing": False, "n_prompt_tokens": self.held}
 
     def restore(self, slot_id, filename):
         self.calls.append("restore")
+        self.held = 42
         return {"n_restored": self.files[filename]}
 
     def save(self, slot_id, filename):
@@ -41,7 +43,7 @@ def setup(tmp_path, monkeypatch):
     fake = FakeServer()
     monkeypatch.setattr(c, "_server", lambda root: fake)
     monkeypatch.setattr(cache_mod, "render_start", lambda server, start, tools, options: (str(start), 42))
-    monkeypatch.setattr(c, "settings", lambda: library.Settings(checkpoint_calls=8))
+    monkeypatch.setattr(c, "settings", lambda: library.Settings(checkpoint_calls=8, save_for_side_jobs=True))
     monkeypatch.setattr(cache_mod, "PRIME_POLL_S", 3600)   # tests drive the primer by hand
     return c, fake
 
@@ -575,3 +577,269 @@ def test_slot_with_the_same_messages_but_new_tools_is_not_trusted(setup, monkeyp
     changed = req(("user", "b"))
     changed["tools"] = [{"type": "function", "function": {"name": "x", "parameters": {"at": 1}}}]
     assert run(c, fake, changed, "s2") != "resumed"
+
+
+# ── side jobs and branches ───────────────────────────────────────────────────
+
+LONG = {"prompt_tokens": 9000, "output_tokens": 100}
+
+
+def side_job(c, fake, slot=1, runs=True):
+    c.before_side_job(base_url=URL, aux_task="gym_tracker",
+                      request={"method": "POST", "body": {"messages": [], "extra_body": {"id_slot": slot}}})
+    if runs:
+        fake.task += 1
+
+
+def chat(c, fake, n, session="s1"):
+    """A long conversation of *n* requests; returns its turns."""
+    turns = [("user", "q0")]
+    for i in range(n):
+        run(c, fake, req(*turns), session, usage=LONG)
+        turns += [("assistant", f"a{i}"), ("user", f"q{i + 1}")]
+    fake.calls.clear()
+    return turns
+
+
+def test_a_side_job_saves_the_long_conversation_first_and_it_comes_back(setup):
+    c, fake = setup
+    turns = chat(c, fake, 3)
+    side_job(c, fake)
+    assert fake.calls == ["save"]
+    assert run(c, fake, req(*turns), "s1", usage=LONG) == "unparked"
+    assert fake.calls == ["save", "restore"]
+
+
+def test_it_comes_back_even_after_the_primer_put_the_start_in(setup):
+    c, fake = setup
+    turns = chat(c, fake, 3)
+    side_job(c, fake)
+    root = llama.server_root(URL)
+    c._prime(root, 1, now=0.0)
+    assert c._prime(root, 1, now=100.0) == "primed"
+    assert run(c, fake, req(*turns), "s1", usage=LONG) == "unparked"
+
+
+def test_several_side_jobs_save_it_once(setup):
+    c, fake = setup
+    turns = chat(c, fake, 3)
+    for _ in range(3):
+        side_job(c, fake)
+    assert fake.calls == ["save"]
+    assert run(c, fake, req(*turns), "s1", usage=LONG) == "unparked"
+
+
+def test_a_side_job_that_never_ran_changes_nothing(setup):
+    c, fake = setup
+    turns = chat(c, fake, 3)
+    side_job(c, fake, runs=False)
+    assert run(c, fake, req(*turns), "s1", usage=LONG) == "continue"
+
+
+@pytest.mark.parametrize("slot", [0, None])
+def test_a_side_job_on_another_slot_or_none_saves_nothing(setup, slot):
+    c, fake = setup
+    chat(c, fake, 3)
+    side_job(c, fake, slot=slot)
+    assert fake.calls == []
+
+
+def test_a_side_job_during_our_own_request_saves_nothing(setup):
+    c, fake = setup
+    turns = chat(c, fake, 3)
+    c.prepare(req(*turns), base_url=URL, session_id="s1", platform="voice")
+    side_job(c, fake, runs=False)
+    assert fake.calls == []
+
+
+def test_a_side_job_with_odd_arguments_never_raises(setup):
+    c, _ = setup
+    c.before_side_job()
+    c.before_side_job(base_url=URL, request={"_truncated": True, "preview": "{"})
+    c.before_side_job(base_url=URL, request="nonsense")
+
+
+def test_a_background_review_leaves_the_conversation_to_llama_server(setup):
+    c, fake = setup
+    turns = chat(c, fake, 10)                          # past checkpoint_calls: used to load the bare start
+    review = [*turns[:-1], ("user", "Review the conversation above.")]
+    assert run(c, fake, req(*review), "s1", usage=LONG) == "continue"
+    assert run(c, fake, req(*turns), "s1", usage=LONG) == "branched"
+    assert fake.calls == []
+
+
+def test_a_new_conversation_or_an_early_change_still_loads_the_start(setup):
+    c, fake = setup
+    chat(c, fake, 10)
+    assert run(c, fake, req(("user", "something else")), "s2", usage=LONG) == "restored"
+    turns = chat(c, fake, 10, "s3")
+    assert run(c, fake, req(*turns[:2], ("user", "edited")), "s3", usage=LONG) == "restored"
+
+
+def test_a_branch_llama_server_could_not_resume_is_not_trusted_again(setup):
+    c, fake = setup
+    turns = chat(c, fake, 10)
+    miss = {**LONG, "cache_read_tokens": 0}
+    assert run(c, fake, req(*turns[:-1], ("user", "x")), "s1", usage=LONG) == "continue"
+    assert run(c, fake, req(*turns), "s1", usage=miss) == "branched"
+    assert run(c, fake, req(*turns[:-1], ("user", "y")), "s1", usage=LONG) == "restored"
+
+
+def test_a_big_side_job_cut_short_by_hermes_uses_the_configured_slot(setup, monkeypatch):
+    import sys
+    import types
+    c, fake = setup
+    config = types.ModuleType("hermes_cli.config")
+    config.read_raw_config_readonly = lambda: {"auxiliary": {"compression": {"extra_body": {"id_slot": 1}}}}
+    monkeypatch.setitem(sys.modules, "hermes_cli", types.ModuleType("hermes_cli"))
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", config)
+    chat(c, fake, 3)
+    cut = {"_truncated": True, "original_type": "dict", "preview": "{"}
+    c.before_side_job(base_url=URL, aux_task="title_generation", request=cut)
+    assert fake.calls == []                            # not pinned: unknown slot, left alone
+    c.before_side_job(base_url=URL, aux_task="compression", request=cut)
+    assert fake.calls == ["save"]
+
+
+# ── a slot llama-server emptied to make room (--kv-unified) ──────────────────
+
+ROOT = "http://llama:8080"
+
+
+def test_an_emptied_slot_stays_empty_until_the_speaker_wakes(setup):
+    c, fake = setup
+    saved(c, fake)
+    c.reload_last_start("voice", delay_s=0, wait=True)
+    fake.calls.clear()
+    fake.held = 0                                      # same job number, nothing in it
+    for t in (0.0, 30.0, 300.0):
+        assert c._prime(ROOT, 1, now=t) == ""          # whoever needed the room keeps it
+    assert fake.calls == []
+    c.ensure_start("voice", wait=True)
+    assert fake.calls == ["restore"]
+    assert run(c, fake, req(("user", "b")), "s2") == "preloaded"
+
+
+def test_a_request_or_wake_up_on_an_emptied_slot_loads_the_start(setup):
+    c, fake = setup
+    saved(c, fake)
+    fake.held = 0
+    assert run(c, fake, req(("user", "b")), "s2") == "restored"
+    fake.calls.clear()
+    fake.held = 0
+    c.ensure_start("voice", wait=True)
+    assert fake.calls == ["restore"]
+    assert run(c, fake, req(("user", "c")), "s3") == "preloaded"
+
+
+def test_an_emptied_conversation_is_never_taken_as_continuing(setup):
+    c, fake = setup
+    turns = chat(c, fake, 3)
+    fake.held = 0
+    side_job(c, fake, runs=False)
+    assert fake.calls == []                            # nothing there to save
+    assert run(c, fake, req(*turns), "s1", usage=LONG) == "restored"
+
+
+def test_a_failing_reload_is_not_retried_every_few_seconds(setup, monkeypatch):
+    c, fake = setup
+    saved(c, fake)
+    fake.task += 1                                     # a side job used the slot
+    tries = []
+
+    def full(slot, file):
+        tries.append(1)
+        raise llama.LlamaError("no room", 500)
+    monkeypatch.setattr(fake, "restore", full)
+    for t in (0.0, 21.0, 26.0, 31.0, 36.0):
+        assert c._prime(ROOT, 1, now=t) == ""
+    assert len(tries) == 1
+    c._prime(ROOT, 1, now=42.0)
+    assert len(tries) == 2
+
+
+# ── making room in a full shared pool ────────────────────────────────────────
+
+class Pool(FakeServer):
+    """Three slots, 100 tokens of room; a load that doesn't fit fails the way llama-server's does."""
+
+    def __init__(self, **held):
+        super().__init__()
+        self.has = {0: 0, 1: 0, 2: 0, **{int(k[1]): v for k, v in held.items()}}
+        self.busy, self.bad = set(), False
+
+    def slots(self):
+        return [{"id": i, "id_task": self.task, "is_processing": i in self.busy, "n_prompt_tokens": n}
+                for i, n in self.has.items()]
+
+    def slot(self, slot_id):
+        return self.slots()[slot_id]
+
+    def erase(self, slot_id):
+        self.calls.append(f"erase {slot_id}")
+        self.has[slot_id] = 0
+
+    def restore(self, slot_id, filename):
+        if self.bad or sum(n for i, n in self.has.items() if i != slot_id) + 42 > 100:
+            self.has[slot_id] = 0
+            raise llama.LlamaError("Unable to restore slot: No available space in KV cache or invalid slot save file", 400)
+        self.has[slot_id] = 42
+        self.calls.append("restore")
+        return {"n_restored": 42}
+
+
+def pool(c, monkeypatch, **held):
+    fake = Pool(**held)
+    monkeypatch.setattr(c, "_server", lambda root: fake)
+    c._home[(ROOT, 1)] = {"key": "chat", "label": "default/desktop", "idle_s": 20, "keep": False}
+    return fake
+
+
+ENTRY = {"file": "f.bin", "tokens": 42, "label": "voice"}
+
+
+def test_the_background_slot_makes_room_first(setup, monkeypatch):
+    c, _ = setup
+    fake = pool(c, monkeypatch, s0=30, s1=50)
+    assert c._restore(fake, ROOT, 2, "k", ENTRY, c.settings()) == "restored"
+    assert fake.calls == ["erase 0", "restore"]
+
+
+def test_then_an_idle_chat_but_never_a_busy_one(setup, monkeypatch):
+    c, _ = setup
+    fake = pool(c, monkeypatch, s0=30, s1=70)
+    assert c._restore(fake, ROOT, 2, "k", ENTRY, c.settings()) == "restored"
+    assert fake.calls == ["erase 0", "erase 1", "restore"]
+    fake = pool(c, monkeypatch, s0=30, s1=70)
+    fake.busy = {1}
+    assert c._restore(fake, ROOT, 2, "k", ENTRY, c.settings()) == ""
+    assert fake.calls == ["erase 0"]
+
+
+def test_a_full_pool_never_loses_the_saved_start_but_a_bad_file_does(setup, monkeypatch):
+    c, _ = setup
+    fake = pool(c, monkeypatch, s1=70)
+    fake.busy = {1}
+    c.library.add(ROOT, "k", "f.bin", tokens=42, size=1, label="voice")
+    c._restore(fake, ROOT, 2, "k", ENTRY, c.settings())
+    assert c.library.lookup(ROOT, "k")
+    fake.has, fake.bad = {0: 0, 1: 0, 2: 0}, True
+    c._restore(fake, ROOT, 2, "k", ENTRY, c.settings())
+    assert not c.library.lookup(ROOT, "k")
+
+
+def test_a_chat_never_empties_a_speakers_slot(setup, monkeypatch):
+    c, _ = setup
+    fake = pool(c, monkeypatch, s2=70)
+    c._home[(ROOT, 2)] = {"key": "v", "label": "voice", "idle_s": 20, "keep": True}
+    assert c._restore(fake, ROOT, 1, "k", ENTRY, c.settings()) == ""
+    assert fake.calls == []
+
+
+def test_saving_for_side_jobs_is_off_unless_asked_for(setup, monkeypatch):
+    c, fake = setup
+    chat(c, fake, 3)
+    monkeypatch.setattr(c, "settings", lambda: library.Settings.from_config({}))
+    side_job(c, fake)
+    assert fake.calls == []
+    assert library.Settings.from_config({"save_for_side_jobs": True}).save_for_side_jobs

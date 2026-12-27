@@ -235,6 +235,22 @@ cross them over: agents on slot 0 send their background tasks to slot 1 and the 
 tasks don't pass through the plugin, but it notices when one has used a slot and loads the right
 start before the next request there.
 
+Better still is a slot just for them, which costs little when the slots share one pool:
+
+```bash
+  -c 131072 --parallel 3 --kv-unified --kv-unified-per-slot 112640
+```
+
+| Slot | Who uses it |
+| --- | --- |
+| 0 | Every agent's background tasks |
+| 1 | Chats |
+| 2 | The voice assistant |
+
+llama-server empties the lowest-numbered idle slot first when the pool is full, so give the agent that
+must always be ready the highest number. A cap per slot a little below the pool (here 18K) leaves room
+for that agent's start beside the longest chat.
+
 ## Settings
 
 All optional, in an agent's `config.yaml`:
@@ -258,6 +274,8 @@ llama_cache:
                          # least this many tokens beyond the start
   park_files: 2          # reused files for those conversations (0 turns this off); use the same
                          # value in every agent, as the files are shared
+  save_for_side_jobs: false # true: also save it before one of Hermes' background tasks takes its slot
+                         # (slow: see "How it works"; a slot just for those tasks is better)
   drop_date: false       # true (or a list of platforms, e.g. [supernova_intercom]): leave Hermes'
                          # "Conversation started" date out, for platforms that stamp the date and
                          # time on every message themselves. A saved start then resumes from the
@@ -324,6 +342,17 @@ notes that number; if it has moved by the next request, something else used the 
 agent, a background job, another program altogether) and the slot isn't trusted. Agents in one
 Hermes gateway share the plugin's notes, and requests to one slot are taken one at a time.
 
+**A slot emptied to make room.** With a shared pool (`--kv-unified`) llama-server clears an idle slot
+when the pool is full, lowest slot number first. The job number doesn't change, but the slot's token
+count drops to 0, so the plugin checks both. It doesn't load the start straight back, which would push
+out whoever needed the room: `ensure_start` (a speaker waking) or the agent's next request does.
+Give the agent that must always be ready the highest slot number.
+
+llama-server clears idle slots for a request, but not for a load, which just fails when the pool is
+full. The plugin then empties idle slots itself until the load fits: slots no agent lives in (background
+tasks) first, then other agents' (a long conversation is saved first), never a kept agent's or a busy
+one. If there's still no room, the saved start is kept and the request reads its prompt as usual.
+
 **A conversation interrupted by another agent.** Before another agent's request runs on a slot,
 if the slot still holds a different agent's conversation (nothing else has run there since) with
 at least `park_min_tokens` beyond its start, that conversation is saved to one of `park_files`
@@ -331,8 +360,19 @@ reused files (`hermes-llama-cache-park-N.bin`). A save holds the whole slot, sta
 about the size of the conversation's context: 640 MB for a 15,000-token conversation on a hybrid
 model. The conversation's next request loads it back (`unparked`) and carries straight on. Each saved
 conversation is used once, kept at most 6 hours, and kept only in memory, so after a restart the
-conversation falls back to loading its start. Hermes' side jobs (titles, compression, ...) don't pass
-through the plugin, so they can't trigger this; send them to another slot.
+conversation falls back to loading its start. 
+
+Hermes' side jobs (titles, memory, compression, plugins' own calls) can be covered too, with
+`save_for_side_jobs: true` in `llama_cache` (off by default: a long chat's save can hold more than 1 GB
+of checkpoints and keeps llama-server busy for seconds). Better, give them a slot of their own. Hermes tells the
+plugin just before it sends one (the `pre_auxiliary_call` hook) and waits while the conversation in that
+job's slot is saved. It works for jobs with an `id_slot`; still, send them to the slot you mind least.
+
+**A request that parts from the conversation near its end.** Hermes' background review, a retry or a
+trimmed turn repeats most of the conversation in the slot, then differs. llama-server goes back to its
+nearest checkpoint by itself, so nothing is loaded (`branched`): loading the bare start would throw
+the conversation away. It must share at least half the slot's messages, and the reply's cached-token
+count is checked afterwards, as in step 4.
 
 After a conversation ends, `reload_last_start(platform)` loads that platform's last start back into
 its slot in the background, unless the slot is busy, or llama-server can resume by itself (step 3)
@@ -368,6 +408,7 @@ Log lines are in each agent's `logs/agent.log`, all starting `llama-cache:`.
 | `off for http://...: llama-server won't save slots` | Start llama-server with `--slot-save-path DIR` |
 | `off for http://...: no llama-server slots endpoint` | The provider isn't llama-server, or it was started with `--no-slots` |
 | `reloaded the start of ... ready for the next conversation` | A long conversation ended and its start went back into the slot: the next one starts instantly. Nothing to fix |
+| `side job T needs slot N; saved X's conversation` | A background job was about to overwrite a long conversation. It comes back at its next message. Nothing to fix |
 | `another agent needs slot N; saved X's conversation` | Two agents share a slot and took turns. The conversation will come back in under a second. Frequent? Give each agent its own slot |
 | `slot N for X: ...` | One line per request saying what the plugin did: `loaded the saved start`, `the slot still holds this start`, `a start the library doesn't have` (read now, saved straight after)... A conversation carrying on is logged only at debug level |
 | `slot N is busy again` / `slot N moved on` / `last prompt was ... tokens`, then `saving X's start at its next request` | The save after a new start didn't find a quiet moment; it's made before the same conversation's next request instead. If the conversation ends first, the start is saved after its next use |

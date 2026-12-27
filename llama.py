@@ -104,10 +104,11 @@ class Server:
     def slot(self, slot_id: int) -> Optional[dict]:
         """One slot from ``/slots``: ``id_task`` (its latest job number), ``is_processing``,
         ``n_prompt_tokens``... llama-server doesn't report a slot's text, only these counts."""
-        for s in self._call("GET", "/slots"):
-            if s.get("id") == slot_id:
-                return s
-        return None
+        return next((s for s in self.slots() if s.get("id") == slot_id), None)
+
+    def slots(self) -> list:
+        """Every slot from ``/slots``."""
+        return self._call("GET", "/slots")
 
     def save(self, slot_id: int, filename: str) -> dict:
         """Write the slot's whole state (KV cache, recurrent state, checkpoints) to *filename* in the
@@ -117,6 +118,10 @@ class Server:
     def restore(self, slot_id: int, filename: str) -> dict:
         """Load a saved state into the slot, replacing what's there. Returns ``n_restored`` (tokens)."""
         return self._call("POST", f"/slots/{slot_id}?action=restore", {"filename": filename}, timeout=120)
+
+    def erase(self, slot_id: int) -> dict:
+        """Empty the slot, giving its room back to a shared pool (``--kv-unified``)."""
+        return self._call("POST", f"/slots/{slot_id}?action=erase", {}, timeout=30)
 
     # ── prompts ──────────────────────────────────────────────────────────────
 

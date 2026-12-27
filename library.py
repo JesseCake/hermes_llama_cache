@@ -47,6 +47,7 @@ class Settings:
     checkpoint_calls: int = 8   # trust llama-server's own checkpoint for fewer calls than this since a load
     park_min_tokens: int = 3000  # save a conversation before another agent takes its slot, if it's this long
     park_files: int = 2          # reused files for those (0 turns it off)
+    save_for_side_jobs: bool = False  # save a long conversation before a side job takes its slot (slow)
     drop_date: Any = False       # True, or a list of platforms: leave Hermes' date line out (they stamp their own)
 
     @classmethod
@@ -69,6 +70,7 @@ class Settings:
             s.checkpoint_calls = max(0, int(cfg.get("checkpoint_calls", s.checkpoint_calls)))
             s.park_min_tokens = max(0, int(cfg.get("park_min_tokens", s.park_min_tokens)))
             s.park_files = max(0, int(cfg.get("park_files", s.park_files)))
+            s.save_for_side_jobs = cfg.get("save_for_side_jobs", s.save_for_side_jobs) is True
             drop = cfg.get("drop_date", s.drop_date)
             s.drop_date = [str(p) for p in drop] if isinstance(drop, (list, tuple)) else bool(drop)
         return s
